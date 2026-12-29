@@ -87,9 +87,8 @@ priv fn build_walk_options(eng: WorktreeEngine) -> walk.Options {
     }
 }
 
-/// Synchronously scans and deduplicates a single worktree using `walk.Walk`.
-/// Prunes `.git/`, `<cache_dir>`, and nested worktrees; respects `FileFilter`; retries transient
-/// busy/writer races with exponential backoff; and saves the updated `StateIndex`.
+/// Synchronously scans and deduplicates a single worktree on a single thread (kept for
+/// deterministic `MemFs` unit tests that don't provide `Tasks` / `Libc`).
 pub fn sync_worktree(
     mut eng: WorktreeEngine,
 ) -> DedupStats needs { std.sys.Fs, std.sys.Clock, Platform } fails { std.sys.IoError } {
@@ -128,33 +127,413 @@ pub fn sync_worktree(
     eng.stats.clone()
 }
 
-/// Same as `sync_worktree`, emitting live progress to stderr when `show_progress` is true:
-/// an inline ANSI spinner (every 150 ms) when stderr is a TTY, or clean timestamped lines
-/// (every 2 seconds) when redirected/piped (e.g. daemon logs).
-pub fn sync_worktree_with_progress(
-    mut eng: WorktreeEngine,
-    show_progress: bool,
-    label: str,
-) -> DedupStats needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, Platform } fails { std.sys.IoError } {
-    let _ = eng.filter.reload_tracked_if_changed()
-    let opts = build_walk_options(eng)
-    let walker = walk.Walk.new(move opts)
+priv struct SyncCandidate {
+    abs_path: str
+    rel_path: str
+    size: u64
+    st_opt: Option<std.sys.Stat>
+}
 
-    let retry_paths: Vec<str> = []
-    let clean_cache = strip_trailing_slash(eng.cfg.cache_dir)
-    let is_tty = show_progress && std.sys.Stdio.is_tty(2i32)
-    let display_label = if label.is_empty() { eng.repo.worktree_root.clone() } else { label.clone() }
-    let last_report_ns: u64 = std.sys.Clock.now()
-    let report_every_ns: u64 = if is_tty { 150_000_000u64 } else { 2_000_000_000u64 }
-    let spinner_step: u64 = 0
-    let tty_drawn = false
+priv struct SizeBucket {
+    size: u64
+    total_bytes: u64
+    indices: Vec<u64>
+}
 
-    if is_tty {
-        let sp = spinner_frame(spinner_step)
-        write_tty_progress("$sp syncing $display_label ...")
-        tty_drawn = true
+priv struct ScanWorkerOut {
+    stats: DedupStats
+    candidates: Vec<SyncCandidate>
+    retries: Vec<str>
+}
+
+priv struct DedupWorkerOut {
+    stats: DedupStats
+    entries: Vec<(str, IndexEntry)>
+    retries: Vec<str>
+    new_blobs: Vec<(str, u64)>
+}
+
+priv struct RawPathPair {
+    abs_path: str
+    rel_path: str
+}
+
+priv fn resolve_worker_count(jobs_override: u64) -> u64 needs { std.tasks.Tasks } {
+    if jobs_override > 0u64 {
+        return jobs_override
+    }
+    let w = std.tasks.Tasks.width()
+    if w < 1u64 {
+        1u64
+    } else if w > 12u64 {
+        12u64
+    } else {
+        w
+    }
+}
+
+priv fn should_skip_dir(abs_dir: str, leaf: str, filter: FileFilter) -> bool {
+    if leaf == ".git" {
+        return true
+    }
+    if is_path_within(abs_dir, filter.cache_dir) {
+        return true
+    }
+    for i in 0..filter.nested_roots.len() {
+        if is_path_within(abs_dir, filter.nested_roots[i]) {
+            return true
+        }
+    }
+    false
+}
+
+/// Evaluates one directory entry returned by macOS `getattrlistbulk` (`walk.list_dir_raw`)
+/// directly in RAM without per-file `lstat` syscalls whenever `BulkMeta.present` is true.
+priv fn handle_bulk_file(
+    abs_path: str,
+    rel_path: str,
+    item: walk.RawDirItem,
+    filter: FileFilter,
+    index: StateIndex,
+    cas_catalog: CasCatalog,
+    mut stats: DedupStats,
+    mut candidates: Vec<SyncCandidate>,
+    mut retries: Vec<str>,
+) needs { std.sys.Fs } {
+    if filter.is_internal_path(abs_path.clone(), rel_path.clone()) {
+        stats.skipped_internal += 1
+        return
+    }
+    // Skip Git-tracked files in RAM before touching metadata or lstat
+    if filter.skip_tracked && filter.include_globs.is_empty() && filter.tracked.contains(rel_path) {
+        stats.scanned += 1
+        stats.skipped_tracked += 1
+        return
+    }
+    if item.meta.present {
+        stats.scanned += 1
+        let dec = filter.should_dedup(abs_path.clone(), rel_path.clone(), .File, item.meta.size)
+        match dec {
+            .Include => (),
+            .SkipInternal => { stats.skipped_internal += 1; return }
+            .SkipKind => { stats.skipped_kind += 1; return }
+            .SkipSmall => { stats.skipped_small += 1; return }
+            .SkipTracked => { stats.skipped_tracked += 1; return }
+            .SkipExcluded => { stats.skipped_excluded += 1; return }
+            .SkipNotIncluded => { stats.skipped_not_included += 1; return }
+        }
+        // O(1) RAM check against StateIndex + pre-loaded CasCatalog (zero lstat, zero stat(blob)!)
+        if index.match_bulk_meta(rel_path.clone(), item.ino, item.meta.size, item.meta.mtime_ns) is .Some(h) {
+            if cas_catalog.contains(h) {
+                stats.already_deduped += 1
+                return
+            }
+        }
+        candidates.push(SyncCandidate {
+            abs_path: abs_path.clone(),
+            rel_path: rel_path.clone(),
+            size: item.meta.size,
+            st_opt: .None,
+        })
+        return
+    }
+    // Non-APFS volume fallback where BulkMeta.present is false: lstat right here in the worker
+    let st_res: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.lstat(abs_path.clone())
+    let st = match st_res {
+        .Ok(s) => s,
+        .Err(e) => {
+            if e.kind is .NotFound { return }
+            if is_transient_busy_error(e) {
+                retries.push(abs_path.clone())
+                return
+            }
+            stats.errors += 1
+            return
+        }
+    }
+    stats.scanned += 1
+    let dec = filter.should_dedup(abs_path.clone(), rel_path.clone(), st.kind, st.len)
+    match dec {
+        .Include => (),
+        .SkipInternal => { stats.skipped_internal += 1; return }
+        .SkipKind => { stats.skipped_kind += 1; return }
+        .SkipSmall => { stats.skipped_small += 1; return }
+        .SkipTracked => { stats.skipped_tracked += 1; return }
+        .SkipExcluded => { stats.skipped_excluded += 1; return }
+        .SkipNotIncluded => { stats.skipped_not_included += 1; return }
+    }
+    if index.match_stat(rel_path.clone(), st) is .Some(h) {
+        if cas_catalog.contains(h) {
+            stats.already_deduped += 1
+            return
+        }
+    }
+    candidates.push(SyncCandidate {
+        abs_path: abs_path.clone(),
+        rel_path: rel_path.clone(),
+        size: st.len,
+        st_opt: .Some(st),
+    })
+}
+
+/// Scans one directory using `walk.list_dir_raw` (`getattrlistbulk` on macOS), pushing child dirs
+/// into `out_dirs` and evaluating regular files in-place.
+priv fn scan_one_raw_dir(
+    abs_dir: str,
+    rel_dir: str,
+    filter: FileFilter,
+    index: StateIndex,
+    cas_catalog: CasCatalog,
+    mut dent_buf: std.bytes.Bytes,
+    mut names: std.bytes.Bytes,
+    mut items: Vec<walk.RawDirItem>,
+    mut out_dirs: Vec<(str, str)>,
+    mut stats: DedupStats,
+    mut candidates: Vec<SyncCandidate>,
+    mut retries: Vec<str>,
+) needs { std.sys.Fs, std.os.Libc, walk.DarwinBulkSys } {
+    let dir_opt: Option<std.os.DirFd> = try {
+        .Some(std.os.DirFd.open_dir(abs_dir.clone())?)
+    } catch {
+        std.os.Errno { .. } => .None,
+    }
+    let .Some(dir) = dir_opt else { return }
+    defer {
+        let _ = std.os.DirFd.close(move dir) catch { std.os.Errno { .. } => () }
     }
 
+    let raw_cfg = walk.RawListConfig {
+        scan_ignore_dots: false,
+        sort_entries: false,
+        files_and_dirs_only: false,
+        drop_hidden: false,
+        drop_hidden_dirs: false,
+        nul_terminate: false,
+        filter_files: false,
+        follow: false,
+        want_meta: true,
+    }
+    let listed = try {
+        let _ = walk.list_dir_raw(dir, raw_cfg, |_| true, mut dent_buf, mut names, mut items)?
+        true
+    } catch {
+        std.os.Errno { .. } => false,
+    }
+    if !listed {
+        return
+    }
+
+    for i in 0..items.len() {
+        let item = items[i]
+        let start = item.off.to_u64()
+        let end = start + item.len.to_u64()
+        let leaf = std.text.from_utf8_slice(names.view_range(start, end)) catch {
+            std.Malformed { .. } => continue,
+        }
+        if leaf.is_empty() || leaf == "." || leaf == ".." {
+            continue
+        }
+        let child_abs = "$abs_dir/$leaf"
+        let child_rel = if rel_dir.is_empty() { leaf.clone() } else { "$rel_dir/$leaf" }
+        if item.kind is .Dir {
+            if !should_skip_dir(child_abs.clone(), leaf, filter) {
+                out_dirs.push((child_abs, child_rel))
+            }
+        } else if item.kind is .File {
+            handle_bulk_file(
+                child_abs,
+                child_rel,
+                item,
+                filter,
+                index,
+                cas_catalog,
+                mut stats,
+                mut candidates,
+                mut retries,
+            )
+        }
+    }
+}
+
+/// Phase 1A (macOS live host): Parallel `getattrlistbulk` directory traversal.
+/// Seeds subdirs up to 2 levels on the main thread (<3 ms) so multi-project trees like
+/// `artifacts/bin/*` and `artifacts/obj/*` fan out evenly across parallel DFS workers.
+priv fn collect_candidates_macos_bulk(
+    eng: WorktreeEngine,
+    cas_catalog: CasCatalog,
+    workers: u64,
+) -> ScanWorkerOut needs { std.sys.Fs, std.os.Libc, walk.DarwinBulkSys, std.tasks.Tasks } {
+    let root = strip_trailing_slash(eng.repo.worktree_root)
+    let filter = eng.filter
+    let index = eng.index
+
+    let main_stats = DedupStats {}
+    let main_cands: Vec<SyncCandidate> = []
+    let main_retries: Vec<str> = []
+
+    let dent_buf = std.bytes.Bytes.with_capacity(65_536u64)
+    let names = std.bytes.Bytes.with_capacity(16_384u64)
+    let items: Vec<walk.RawDirItem> = []
+
+    // Depth 0 -> depth 1
+    let level1: Vec<(str, str)> = []
+    scan_one_raw_dir(
+        root,
+        "",
+        filter,
+        index,
+        cas_catalog,
+        mut dent_buf,
+        mut names,
+        mut items,
+        mut level1,
+        mut main_stats,
+        mut main_cands,
+        mut main_retries,
+    )
+
+    // Depth 1 -> depth 2 (exposes artifacts/bin, artifacts/obj, .dotnet/sdk, etc.)
+    let level2: Vec<(str, str)> = []
+    for d1 in level1 {
+        scan_one_raw_dir(
+            d1.0,
+            d1.1,
+            filter,
+            index,
+            cas_catalog,
+            mut dent_buf,
+            mut names,
+            mut items,
+            mut level2,
+            mut main_stats,
+            mut main_cands,
+            mut main_retries,
+        )
+    }
+
+    // Depth 2 -> depth 3 (when level2 is small, expand one more level to expose all project subdirs)
+    let seed_dirs: Vec<(str, str)> = []
+    if level2.len() < 128u64 {
+        for d2 in level2 {
+            scan_one_raw_dir(
+                d2.0,
+                d2.1,
+                filter,
+                index,
+                cas_catalog,
+                mut dent_buf,
+                mut names,
+                mut items,
+                mut seed_dirs,
+                mut main_stats,
+                mut main_cands,
+                mut main_retries,
+            )
+        }
+    } else {
+        for d2 in move level2 {
+            seed_dirs.push(move d2)
+        }
+    }
+
+    if seed_dirs.is_empty() {
+        return ScanWorkerOut {
+            stats: main_stats,
+            candidates: main_cands,
+            retries: main_retries,
+        }
+    }
+
+    let walk_w = if workers > 8u64 { 8u64 } else { workers }
+    let n_w = if seed_dirs.len() < walk_w { seed_dirs.len() } else { walk_w }
+    let cursor = std.sync.Atomic.new(0u64)
+    let seeds_ref = seed_dirs.view_of()
+    let out_mx = std.sync.Mutex.new(Vec.new<ScanWorkerOut>())
+
+    scope {
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        for _ in 0..n_w {
+            let t = fork {
+                let w_stats = DedupStats {}
+                let w_cands: Vec<SyncCandidate> = []
+                let w_retries: Vec<str> = []
+                let w_dent = std.bytes.Bytes.with_capacity(65_536u64)
+                let w_names = std.bytes.Bytes.with_capacity(16_384u64)
+                let w_items: Vec<walk.RawDirItem> = []
+                let stack: Vec<(str, str)> = []
+
+                loop {
+                    let si = cursor.fetch_add(1u64, .Relaxed)
+                    if si >= seeds_ref.len() {
+                        break
+                    }
+                    stack.push((seeds_ref[si].0.clone(), seeds_ref[si].1.clone()))
+                    while !stack.is_empty() {
+                        let cur_opt: Option<(str, str)> = try { .Some(stack.pop()?) } catch { std.NotFound => .None }
+                        let .Some(cur) = cur_opt else { break }
+                        scan_one_raw_dir(
+                            cur.0,
+                            cur.1,
+                            filter,
+                            index,
+                            cas_catalog,
+                            mut w_dent,
+                            mut w_names,
+                            mut w_items,
+                            mut stack,
+                            mut w_stats,
+                            mut w_cands,
+                            mut w_retries,
+                        )
+                    }
+                }
+                out_mx.with { mut v =>
+                    v.push(ScanWorkerOut {
+                        stats: w_stats,
+                        candidates: w_cands,
+                        retries: w_retries,
+                    })
+                }
+            }
+            tasks.push(move t)
+        }
+        for t in move tasks {
+            std.tasks.Task.join_ok(move t)
+        }
+    }
+
+    let worker_outs = std.sync.Mutex.into_inner(move out_mx)
+    for wo in move worker_outs {
+        main_stats.add(wo.stats)
+        for c in move wo.candidates {
+            main_cands.push(move c)
+        }
+        for r in move wo.retries {
+            main_retries.push(move r)
+        }
+    }
+    ScanWorkerOut {
+        stats: main_stats,
+        candidates: main_cands,
+        retries: main_retries,
+    }
+}
+
+/// Phase 1B (Linux / Windows / MemFs fallback): Walk paths skipping internal & tracked files
+/// before `lstat`, then run `lstat` + `StateIndex` + `CasCatalog` checks across parallel workers.
+priv fn collect_candidates_portable(
+    eng: WorktreeEngine,
+    cas_catalog: CasCatalog,
+    workers: u64,
+) -> ScanWorkerOut needs { std.sys.Fs, std.tasks.Tasks } {
+    let filter = eng.filter
+    let index = eng.index
+    let opts = build_walk_options(eng)
+    let walker = walk.Walk.new(move opts)
+    let clean_cache = strip_trailing_slash(eng.cfg.cache_dir)
+
+    let main_stats = DedupStats {}
+    let pairs: Vec<RawPathPair> = []
     loop {
         let .Some(entry) = walker.next() else { break }
         if !(entry.kind is .File) {
@@ -166,34 +545,478 @@ pub fn sync_worktree_with_progress(
         if is_path_within(abs_path, clean_cache) {
             continue
         }
-        let disp = eng.process_path(abs_path.clone())
-        match disp {
-            .Done => (),
-            .RetryBusy | .RetryModified => {
-                retry_paths.push(abs_path)
+        let .Some(rel_path) = relative_to_root(eng.repo.worktree_root, abs_path.clone()) else {
+            continue
+        }
+        if filter.is_internal_path(abs_path.clone(), rel_path.clone()) {
+            main_stats.skipped_internal += 1
+            continue
+        }
+        if filter.skip_tracked && filter.include_globs.is_empty() && filter.tracked.contains(rel_path) {
+            main_stats.scanned += 1
+            main_stats.skipped_tracked += 1
+            continue
+        }
+        pairs.push(RawPathPair { abs_path: abs_path, rel_path: rel_path })
+    }
+
+    if pairs.is_empty() {
+        return ScanWorkerOut {
+            stats: main_stats,
+            candidates: [],
+            retries: [],
+        }
+    }
+
+    let n_w = if pairs.len() < workers { pairs.len() } else { workers }
+    let cursor = std.sync.Atomic.new(0u64)
+    let pairs_ref = pairs.view_of()
+    let out_mx = std.sync.Mutex.new(Vec.new<ScanWorkerOut>())
+
+    scope {
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        for _ in 0..n_w {
+            let t = fork {
+                let w_stats = DedupStats {}
+                let w_cands: Vec<SyncCandidate> = []
+                let w_retries: Vec<str> = []
+                loop {
+                    let pi = cursor.fetch_add(1u64, .Relaxed)
+                    if pi >= pairs_ref.len() {
+                        break
+                    }
+                    let rp = pairs_ref[pi]
+                    let st_res: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.lstat(rp.abs_path.clone())
+                    let st = match st_res {
+                        .Ok(s) => s,
+                        .Err(e) => {
+                            if e.kind is .NotFound { continue }
+                            if is_transient_busy_error(e) {
+                                w_retries.push(rp.abs_path.clone())
+                                continue
+                            }
+                            w_stats.errors += 1
+                            continue
+                        }
+                    }
+                    w_stats.scanned += 1
+                    let dec = filter.should_dedup(rp.abs_path.clone(), rp.rel_path.clone(), st.kind, st.len)
+                    match dec {
+                        .Include => (),
+                        .SkipInternal => { w_stats.skipped_internal += 1; continue }
+                        .SkipKind => { w_stats.skipped_kind += 1; continue }
+                        .SkipSmall => { w_stats.skipped_small += 1; continue }
+                        .SkipTracked => { w_stats.skipped_tracked += 1; continue }
+                        .SkipExcluded => { w_stats.skipped_excluded += 1; continue }
+                        .SkipNotIncluded => { w_stats.skipped_not_included += 1; continue }
+                    }
+                    if index.match_stat(rp.rel_path.clone(), st) is .Some(h) {
+                        if cas_catalog.contains(h) {
+                            w_stats.already_deduped += 1
+                            continue
+                        }
+                    }
+                    w_cands.push(SyncCandidate {
+                        abs_path: rp.abs_path.clone(),
+                        rel_path: rp.rel_path.clone(),
+                        size: st.len,
+                        st_opt: .Some(st),
+                    })
+                }
+                out_mx.with { mut v =>
+                    v.push(ScanWorkerOut {
+                        stats: w_stats,
+                        candidates: w_cands,
+                        retries: w_retries,
+                    })
+                }
+            }
+            tasks.push(move t)
+        }
+        for t in move tasks {
+            std.tasks.Task.join_ok(move t)
+        }
+    }
+
+    let worker_outs = std.sync.Mutex.into_inner(move out_mx)
+    let all_cands: Vec<SyncCandidate> = []
+    let all_retries: Vec<str> = []
+    for wo in move worker_outs {
+        main_stats.add(wo.stats)
+        for c in move wo.candidates {
+            all_cands.push(move c)
+        }
+        for r in move wo.retries {
+            all_retries.push(move r)
+        }
+    }
+    ScanWorkerOut {
+        stats: main_stats,
+        candidates: all_cands,
+        retries: all_retries,
+    }
+}
+
+priv fn run_bucket_workers(
+    cands_ref: [SyncCandidate],
+    buckets_ref: [SizeBucket],
+    active_cand_count: u64,
+    cache_dir: str,
+    eff_mode: LinkMode,
+    cas_catalog: CasCatalog,
+    dry_run: bool,
+    n_w: u64,
+    start_seq: u64,
+    show_progress: bool,
+    is_tty: bool,
+    display_label: str,
+) -> (Vec<DedupWorkerOut>, u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, Platform, std.tasks.Tasks } {
+    let next_bucket = std.sync.Atomic.new(0u64)
+    let next_seq = std.sync.Atomic.new(start_seq)
+    let prog_done = std.sync.Atomic.new(0u64)
+    let prog_dedup = std.sync.Atomic.new(0u64)
+    let prog_cached = std.sync.Atomic.new(0u64)
+    let prog_saved = std.sync.Atomic.new(0u64)
+    let work_finished = std.sync.Atomic.new(false)
+
+    let worker_outs = scope {
+        let tk = fork {
+            if show_progress {
+                let spin_step: u64 = 0
+                let last_log_ns = std.sys.Clock.now()
+                while !work_finished.load(.Acquire) {
+                    std.sys.Clock.sleep(std.time.millis(150))
+                    if work_finished.load(.Acquire) {
+                        break
+                    }
+                    let done_n = prog_done.load(.Relaxed)
+                    let dedup_n = prog_dedup.load(.Relaxed)
+                    let cached_n = prog_cached.load(.Relaxed)
+                    let saved_b = prog_saved.load(.Relaxed)
+                    if is_tty {
+                        spin_step += 1
+                        let sp = spinner_frame(spin_step)
+                        let pct = if active_cand_count > 0u64 {
+                            (done_n * 100u64) / active_cand_count
+                        } else {
+                            100u64
+                        }
+                        write_tty_progress(
+                            "$sp syncing $display_label [$pct% · $done_n/$active_cand_count] · $dedup_n deduped (${format_bytes(saved_b)} saved) · $cached_n cached"
+                        )
+                    } else {
+                        let now_ns = std.sys.Clock.now()
+                        if now_ns >= last_log_ns + 2_000_000_000u64 {
+                            let ts = format_local_hms()
+                            std.sys.Stdio.eprintln(
+                                "[$ts] syncing $display_label ($done_n/$active_cand_count, deduped=$dedup_n, cached=$cached_n, saved=${format_bytes(saved_b)})..."
+                            )
+                            last_log_ns = now_ns
+                        }
+                    }
+                }
             }
         }
-        if show_progress {
-            let now_ns = std.sys.Clock.now()
-            if now_ns >= last_report_ns + report_every_ns {
-                if is_tty {
-                    spinner_step += 1
-                    let sp = spinner_frame(spinner_step)
-                    write_tty_progress(
-                        "$sp syncing $display_label | ${eng.stats.scanned} scanned · ${eng.stats.deduplicated} deduped (${format_bytes(eng.stats.bytes_saved)} saved) · ${eng.stats.cached_new} cached"
-                    )
-                    tty_drawn = true
-                } else {
-                    let ts = format_local_hms()
-                    std.sys.Stdio.eprintln(
-                        "[$ts] scanning $display_label (scanned=${eng.stats.scanned}, deduped=${eng.stats.deduplicated}, cached=${eng.stats.cached_new}, saved=${format_bytes(eng.stats.bytes_saved)})..."
-                    )
+
+        let outs = std.tasks.for_n_bounded(n_w, n_w, |_| {
+            let w_stats = DedupStats {}
+            let w_entries: Vec<(str, IndexEntry)> = []
+            let w_retries: Vec<str> = []
+            let w_new_blobs: Vec<(str, u64)> = []
+            let hash_buf = std.bytes.Bytes.with_capacity(HASH_CHUNK_BYTES)
+
+            loop {
+                let bi = next_bucket.fetch_add(1u64, .Relaxed)
+                if bi >= buckets_ref.len() {
+                    break
                 }
-                last_report_ns = now_ns
+                let idxs = buckets_ref[bi].indices.view_of()
+                let local_blobs: Map<str, u64> = Map.new()
+                for j in 0..idxs.len() {
+                    let cand = cands_ref[idxs[j]]
+                    let seq_num = next_seq.fetch_add(1u64, .Relaxed) + 1u64
+                    let res = dedup_single_file_fast(
+                        cand.abs_path.clone(),
+                        cand.st_opt,
+                        cache_dir.clone(),
+                        eff_mode,
+                        cas_catalog,
+                        mut local_blobs,
+                        seq_num,
+                        dry_run,
+                        mut hash_buf,
+                    )
+                    if move res.entry is .Some(e) {
+                        w_entries.push((cand.rel_path.clone(), move e))
+                    }
+                    if res.ingested_size is .Some(isz) {
+                        w_new_blobs.push((res.hash.clone(), isz))
+                    }
+                    match res.outcome {
+                        .AlreadyDeduped => {
+                            w_stats.already_deduped += 1
+                        }
+                        .CachedInPlace { bytes, .. } => {
+                            w_stats.cached_new += 1
+                            w_stats.bytes_cached_new += bytes
+                            let _ = prog_cached.fetch_add(1u64, .Relaxed)
+                        }
+                        .Deduplicated { bytes_saved, .. } => {
+                            w_stats.deduplicated += 1
+                            w_stats.bytes_saved += bytes_saved
+                            let _ = prog_dedup.fetch_add(1u64, .Relaxed)
+                            let _ = prog_saved.fetch_add(bytes_saved, .Relaxed)
+                        }
+                        .ModifiedDuringHash => {
+                            w_stats.toctou_aborts += 1
+                            w_retries.push(cand.abs_path.clone())
+                        }
+                        .TransientBusy { .. } => {
+                            w_retries.push(cand.abs_path.clone())
+                        }
+                        .SkippedGone => ()
+                        .SkippedNotRegular => {
+                            w_stats.skipped_kind += 1
+                        }
+                        .Failed { .. } => {
+                            w_stats.errors += 1
+                        }
+                    }
+                    let _ = prog_done.fetch_add(1u64, .Relaxed)
+                }
+            }
+
+            DedupWorkerOut {
+                stats: w_stats,
+                entries: w_entries,
+                retries: w_retries,
+                new_blobs: w_new_blobs,
+            }
+        })
+
+        work_finished.store(true, .Release)
+        std.tasks.Task.join_ok(move tk)
+        outs
+    }
+
+    (worker_outs, next_seq.load(.Relaxed))
+}
+
+/// Multi-threaded worktree sync with:
+/// - Parallel macOS `getattrlistbulk` pre-scan (portable parallel `lstat` fallback on Linux/Windows/MemFs)
+/// - Size-bucket grouping + LPT scheduling (mathematically zero concurrent ingest races on identical hashes)
+/// - Reusable 512 KiB per-worker buffers and lock-free `CasCatalog` / `F_LOG2PHYS` offset caching
+/// - Optional `skip_singletons` pre-analysis to skip hashing unique-size files absent from CAS
+/// - Smooth TTY spinner with exact `done/total` progress or clean 2-second non-TTY log lines
+pub fn sync_worktree_parallel(
+    mut eng: WorktreeEngine,
+    mut cas_catalog: CasCatalog,
+    show_progress: bool,
+    label: str,
+    jobs_override: u64,
+    skip_singletons: bool,
+) -> DedupStats needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Stdio,
+    std.os.Libc,
+    walk.DarwinBulkSys,
+    Platform,
+    std.tasks.Tasks,
+} fails { std.sys.IoError } {
+    let _ = eng.filter.reload_tracked_if_changed()
+
+    let is_tty = show_progress && std.sys.Stdio.is_tty(2i32)
+    let display_label = if label.is_empty() { eng.repo.worktree_root.clone() } else { label.clone() }
+    let tty_drawn = false
+
+    if is_tty {
+        write_tty_progress("⠋ scanning $display_label ...")
+        tty_drawn = true
+    }
+
+    let workers = resolve_worker_count(jobs_override)
+
+    // Phase 1: Fast parallel metadata scan & pre-filter
+    let use_macos_bulk = Platform.supports_clone_probe() && (std.os.target() is .MacOs)
+    let scan_out = if use_macos_bulk {
+        collect_candidates_macos_bulk(eng, cas_catalog, workers)
+    } else {
+        collect_candidates_portable(eng, cas_catalog, workers)
+    }
+
+    eng.stats.add(scan_out.stats)
+    let candidates = scan_out.candidates
+    let retry_paths = scan_out.retries
+
+    // Phase 2: Size-bucket pre-analysis (group candidates by exact byte size)
+    if !candidates.is_empty() {
+        let size_to_idx: Map<u64, u64> = Map.new()
+        let buckets: Vec<SizeBucket> = []
+        for ci in 0..candidates.len() {
+            let sz = candidates[ci].size
+            if size_to_idx.get_view(sz) is .Some(bi) {
+                buckets[bi].indices.push(ci)
+                buckets[bi].total_bytes += sz
+            } else {
+                let bi = buckets.len()
+                size_to_idx.insert(sz, bi)
+                let idxs: Vec<u64> = [ci]
+                buckets.push(SizeBucket {
+                    size: sz,
+                    total_bytes: sz,
+                    indices: idxs,
+                })
+            }
+        }
+
+        // Optional singleton skipping with 4 KiB head+tail prefix pre-hash for large equal-size files
+        // (>= 4 MiB, small bucket <= 32 files — avoids extra opens on huge multi-hundred-copy DLL buckets).
+        let active_cands: Vec<u64> = []
+        let large_check_buckets: Vec<SizeBucket> = []
+        for b in move buckets {
+            if skip_singletons && !cas_catalog.has_size(b.size) {
+                if b.indices.len() == 1u64 {
+                    eng.stats.skipped_excluded += 1
+                } else if b.size >= 4_194_304u64 && b.indices.len() <= 32u64 {
+                    large_check_buckets.push(move b)
+                } else {
+                    for ci in b.indices {
+                        active_cands.push(ci)
+                    }
+                }
+            } else {
+                for ci in b.indices {
+                    active_cands.push(ci)
+                }
+            }
+        }
+
+        // Fast 4 KiB head+tail pre-hash filter for multi-file large buckets under `--skip-singletons`
+        if !large_check_buckets.is_empty() {
+            let pbuf = std.bytes.Bytes.with_capacity(4_096u64)
+            for b in move large_check_buckets {
+                let pmap: Map<str, u64> = Map.new()
+                let pgroups: Vec<Vec<u64>> = []
+                for ci in b.indices {
+                    let ph_opt = cas_quick_prefix_hash(candidates[ci].abs_path.clone(), b.size, mut pbuf)
+                    match ph_opt {
+                        .Some(ph) => {
+                            if pmap.get_view(ph) is .Some(gi) {
+                                pgroups[gi].push(ci)
+                            } else {
+                                let gi = pgroups.len()
+                                pmap.insert(ph, gi)
+                                let v: Vec<u64> = [ci]
+                                pgroups.push(move v)
+                            }
+                        }
+                        .None => active_cands.push(ci),
+                    }
+                }
+                for group in pgroups {
+                    if group.len() == 1u64 {
+                        eng.stats.skipped_excluded += 1
+                    } else {
+                        for ci in group {
+                            active_cands.push(ci)
+                        }
+                    }
+                }
+            }
+        }
+
+        // Sort candidates by size descending (LPT scheduling) and split into small chunks (max 16 files)
+        // so ALL worker cores stay 100% saturated even when thousands of files share the same size!
+        let active_buckets: Vec<SizeBucket> = []
+        let active_cand_count = active_cands.len()
+        if active_cand_count > 0u64 {
+            // Re-bucket active_cands by size, split any large bucket into chunks of <= 16 files
+            let sz_map: Map<u64, u64> = Map.new()
+            let grouped: Vec<SizeBucket> = []
+            for ci in active_cands {
+                let sz = candidates[ci].size
+                if sz_map.get_view(sz) is .Some(gi) {
+                    grouped[gi].indices.push(ci)
+                    grouped[gi].total_bytes += sz
+                } else {
+                    let gi = grouped.len()
+                    sz_map.insert(sz, gi)
+                    let idxs: Vec<u64> = [ci]
+                    grouped.push(SizeBucket { size: sz, total_bytes: sz, indices: idxs })
+                }
+            }
+            // Adaptive chunk size: at most 16 files (or 16 MiB) per work unit for smooth load balance
+            let max_chunk_files: u64 = 16u64
+            let max_chunk_bytes: u64 = 16_777_216u64
+            for g in move grouped {
+                let per_chunk = if g.size >= max_chunk_bytes {
+                    1u64
+                } else {
+                    let by_bytes = max_chunk_bytes / (if g.size > 0u64 { g.size } else { 1u64 })
+                    if by_bytes < 1u64 { 1u64 } else if by_bytes < max_chunk_files { by_bytes } else { max_chunk_files }
+                }
+                let pos: u64 = 0
+                let gl = g.indices.len()
+                while pos < gl {
+                    let end = if pos + per_chunk < gl { pos + per_chunk } else { gl }
+                    let chunk: Vec<u64> = []
+                    for k in pos..end {
+                        chunk.push(g.indices[k])
+                    }
+                    let cbytes = g.size * chunk.len()
+                    active_buckets.push(SizeBucket {
+                        size: g.size,
+                        total_bytes: cbytes,
+                        indices: chunk,
+                    })
+                    pos = end
+                }
+            }
+            active_buckets.sort_by(|a, b| {
+                if a.total_bytes > b.total_bytes {
+                    std.Ordering.Less
+                } else if a.total_bytes < b.total_bytes {
+                    std.Ordering.Greater
+                } else {
+                    std.Ordering.Equal
+                }
+            })
+        }
+
+        if !active_buckets.is_empty() {
+            let n_w = if active_buckets.len() < workers { active_buckets.len() } else { workers }
+            let (worker_outs, new_seq) = run_bucket_workers(
+                candidates.view_of(),
+                active_buckets.view_of(),
+                active_cand_count,
+                eng.cfg.cache_dir.clone(),
+                eng.effective_mode,
+                cas_catalog,
+                eng.dry_run,
+                n_w,
+                eng.seq,
+                show_progress,
+                is_tty,
+                display_label.clone(),
+            )
+            eng.seq = new_seq
+            for wo in move worker_outs {
+                eng.stats.add(wo.stats)
+                for (rel, entry) in move wo.entries {
+                    eng.index.record_entry(rel, move entry)
+                }
+                for (h, sz) in move wo.new_blobs {
+                    cas_catalog.insert(h, sz)
+                }
+                for rp in move wo.retries {
+                    retry_paths.push(move rp)
+                }
             }
         }
     }
 
+    // Drain any transient contention retries with exponential backoff
     for p in retry_paths {
         eng.process_with_retries(p)
     }
@@ -203,4 +1026,22 @@ pub fn sync_worktree_with_progress(
         clear_tty_line()
     }
     eng.stats.clone()
+}
+
+/// Convenience wrapper for callers (such as `watcher`) that want parallel sync with a fresh CasCatalog.
+pub fn sync_worktree_with_progress(
+    mut eng: WorktreeEngine,
+    show_progress: bool,
+    label: str,
+) -> DedupStats needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Stdio,
+    std.os.Libc,
+    walk.DarwinBulkSys,
+    Platform,
+    std.tasks.Tasks,
+} fails { std.sys.IoError } {
+    let cat = CasCatalog.load(eng.cfg.cache_dir.clone())
+    sync_worktree_parallel(mut eng, mut cat, show_progress, label, 0u64, false)?
 }

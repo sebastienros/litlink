@@ -1,11 +1,66 @@
 namespace litlink
 
-pub const HASH_CHUNK_BYTES: u64 = 131_072u64
+pub const HASH_CHUNK_BYTES: u64 = 524_288u64
 
 /// Registered worktree entry stored in `<cache>/worktrees.toml`.
 pub struct RegisteredWorktree {
     pub id: str
     pub root: str
+}
+
+/// Pre-loaded in-memory catalog of existing CAS blobs for O(1) existence & size lookups.
+pub struct CasCatalog {
+    pub blobs: Map<str, u64>
+    pub sizes: Set<u64>
+}
+
+pub fn CasCatalog.empty() -> CasCatalog {
+    CasCatalog {
+        blobs: Map.new(),
+        sizes: Set.new(),
+    }
+}
+
+pub fn CasCatalog.load(cache_dir: str) -> CasCatalog needs { std.sys.Fs } {
+    let cat = CasCatalog.empty()
+    let blobs_dir = std.path.join(cache_dir, "blobs")
+    let shards = std.sys.Fs.list(blobs_dir) catch {
+        std.sys.IoError { .. } => return cat,
+    }
+    for shard in shards {
+        if !(shard.kind is .Dir) {
+            continue
+        }
+        let sdir = std.path.join(blobs_dir, shard.name)
+        let files = std.sys.Fs.list(sdir) catch {
+            std.sys.IoError { .. } => continue,
+        }
+        for f in files {
+            if !(f.kind is .File) {
+                continue
+            }
+            let p = std.path.join(sdir, f.name)
+            let st = std.sys.Fs.lstat(p) catch {
+                std.sys.IoError { .. } => continue,
+            }
+            cat.blobs.insert(f.name.clone(), st.len)
+            let _ = cat.sizes.insert(st.len)
+        }
+    }
+    cat
+}
+
+pub fn CasCatalog.contains(cat: CasCatalog, hash: str) -> bool {
+    cat.blobs.get_view(hash) is .Some(_)
+}
+
+pub fn CasCatalog.has_size(cat: CasCatalog, sz: u64) -> bool {
+    cat.sizes.contains(sz)
+}
+
+pub fn CasCatalog.insert(mut cat: CasCatalog, hash: str, sz: u64) {
+    cat.blobs.insert(hash.clone(), sz)
+    let _ = cat.sizes.insert(sz)
 }
 
 /// Returns the sharded blob path `<cache>/blobs/<xx>/<hash64>`.
@@ -22,9 +77,25 @@ pub fn cas_state_index_path(cache_dir: str, worktree_id: str) -> str {
 /// Initializes a cache directory structure (`blobs/`, `tmp/`, `state/`, `config.toml`)
 /// and cleans any stale staging files left in `tmp/`.
 pub fn cas_init(cache_dir: str, cfg: Config) needs { std.sys.Fs } fails { std.sys.IoError } {
-    std.sys.Fs.make_dir_all(std.path.join(cache_dir.clone(), "blobs"))?
+    let blobs_dir = std.path.join(cache_dir.clone(), "blobs")
+    std.sys.Fs.make_dir_all(blobs_dir.clone())?
     std.sys.Fs.make_dir_all(std.path.join(cache_dir.clone(), "tmp"))?
     std.sys.Fs.make_dir_all(std.path.join(cache_dir.clone(), "state"))?
+
+    // Pre-create all 256 hex shard directories once so ingest never calls make_dir_all on hot path.
+    let sentinel = std.path.join(blobs_dir.clone(), "ff")
+    if !(std.sys.Fs.exists(sentinel) catch { std.sys.IoError { .. } => false }) {
+        let hex_digits = "0123456789abcdef"
+        for hi in 0..16u64 {
+            let hc = hex_digits[hi..hi + 1]
+            for lo in 0..16u64 {
+                let lc = hex_digits[lo..lo + 1]
+                let _ = std.sys.Fs.make_dir_all(std.path.join(blobs_dir.clone(), "$hc$lc")) catch {
+                    std.sys.IoError { .. } => (),
+                }
+            }
+        }
+    }
 
     let cfg_path = std.path.join(cache_dir.clone(), "config.toml")
     if !std.sys.Fs.exists(cfg_path.clone())? {
@@ -60,11 +131,10 @@ pub fn cas_clean_tmp(cache_dir: str) needs { std.sys.Fs } {
     }
 }
 
-/// Streams an already-open file descriptor through BLAKE3 in fixed 128 KiB chunks.
-/// Uses constant memory regardless of file size.
-pub fn cas_hash_fd(fd: std.os.Fd) -> (str, u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+/// Streams an already-open file descriptor through BLAKE3 reusing caller's scratch buffer.
+/// Uses constant memory regardless of file size with zero per-file heap allocation.
+pub fn cas_hash_fd_buf(fd: std.os.Fd, mut buf: std.bytes.Bytes) -> (str, u64) needs { std.sys.Fs } fails { std.sys.IoError } {
     let hasher = std.hash.Blake3.new()
-    let buf = std.bytes.Bytes.with_capacity(HASH_CHUNK_BYTES)
     let total: u64 = 0
     loop {
         buf.clear()
@@ -79,12 +149,17 @@ pub fn cas_hash_fd(fd: std.os.Fd) -> (str, u64) needs { std.sys.Fs } fails { std
     (hex_encode(digest), total)
 }
 
-/// Copies all bytes from `src_fd` into a new file at `dst_path` using fixed 128 KiB chunks.
-pub fn copy_fd_to_new_file(src_fd: std.os.Fd, dst_path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+/// Streams an already-open file descriptor through BLAKE3 in fixed 512 KiB chunks.
+pub fn cas_hash_fd(fd: std.os.Fd) -> (str, u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let buf = std.bytes.Bytes.with_capacity(HASH_CHUNK_BYTES)
+    cas_hash_fd_buf(fd, mut buf)?
+}
+
+/// Copies all bytes from `src_fd` into a new file at `dst_path` reusing caller's scratch buffer.
+pub fn copy_fd_to_new_file_buf(src_fd: std.os.Fd, dst_path: str, mut buf: std.bytes.Bytes) needs { std.sys.Fs } fails { std.sys.IoError } {
     let dst_fd = std.sys.Fs.open(dst_path.clone(), .CreateNew)?
     defer std.sys.Fs.close_quiet(move dst_fd)
 
-    let buf = std.bytes.Bytes.with_capacity(HASH_CHUNK_BYTES)
     let off: u64 = 0
     loop {
         buf.clear()
@@ -97,11 +172,149 @@ pub fn copy_fd_to_new_file(src_fd: std.os.Fd, dst_path: str) needs { std.sys.Fs 
     }
 }
 
+/// Copies all bytes from `src_fd` into a new file at `dst_path` using fixed 512 KiB chunks.
+pub fn copy_fd_to_new_file(src_fd: std.os.Fd, dst_path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let buf = std.bytes.Bytes.with_capacity(HASH_CHUNK_BYTES)
+    copy_fd_to_new_file_buf(src_fd, dst_path, mut buf)?
+}
+
+/// Thread-safe, zero-mkdir-hot-path CAS ingestion using a pre-allocated sequence number and
+/// reusable copy buffer.
+pub fn cas_ingest_from_fd_seq(
+    cache_dir: str,
+    src_fd: std.os.Fd,
+    hash_hex: str,
+    prefer_clone: bool,
+    executable: bool,
+    seq_num: u64,
+    mut copy_buf: std.bytes.Bytes,
+) -> bool needs { std.sys.Fs, Platform } fails { std.sys.IoError } {
+    let dest = cas_blob_path(cache_dir.clone(), hash_hex.clone())
+    if std.sys.Fs.exists(dest.clone())? {
+        return false
+    }
+
+    let tmp_dir = std.path.join(cache_dir.clone(), "tmp")
+    let pid = Platform.current_pid()
+    let stage = std.path.join(tmp_dir.clone(), "ingest-$pid-$seq_num")
+    let _ = remove_quiet(stage.clone())
+    errdefer {
+        let _ = remove_quiet(stage.clone())
+    }
+
+    let cloned = if prefer_clone {
+        let c_res: Result<bool, std.sys.IoError> = try Platform.clone_fd_to_path(src_fd, stage.clone())
+        match c_res {
+            .Ok(v) => v,
+            .Err(e) => {
+                if e.kind is .NotFound {
+                    std.sys.Fs.make_dir_all(tmp_dir.clone())?
+                    Platform.clone_fd_to_path(src_fd, stage.clone())?
+                } else {
+                    fail e
+                }
+            }
+        }
+    } else {
+        false
+    }
+    if !cloned {
+        let cp_res: Result<(), std.sys.IoError> = try copy_fd_to_new_file_buf(src_fd, stage.clone(), mut copy_buf)
+        match cp_res {
+            .Ok(_) => (),
+            .Err(e) => {
+                if e.kind is .NotFound {
+                    std.sys.Fs.make_dir_all(tmp_dir.clone())?
+                    copy_fd_to_new_file_buf(src_fd, stage.clone(), mut copy_buf)?
+                } else {
+                    fail e
+                }
+            }
+        }
+    }
+
+    // Mark CAS blob read-only (0555 if executable so apphosts/binaries remain runnable in hardlink/symlink modes, else 0444).
+    let blob_mode: u32 = if executable { 0o555u32 } else { 0o444u32 }
+    let _ = try { Platform.set_mode(stage.clone(), blob_mode)?; true } catch {
+        std.sys.IoError { .. } => false,
+    }
+
+    // Publish atomically using hardlink (`link_os`) which NEVER overwrites an existing blob:
+    // if another thread or process won the race, `link_os` returns `.Exists` cleanly so the
+    // loser removes `stage` and returns `false` (and clones from the winning blob).
+    let stage_os = std.path.OsPath.from_str(stage.clone())
+    let dest_os = std.path.OsPath.from_str(dest.clone())
+    let link_res: Result<(), std.sys.IoError> = try std.sys.Fs.link_os(stage_os.clone(), dest_os.clone())
+    match link_res {
+        .Ok(_) => {
+            let _ = remove_quiet(stage)
+            return cloned
+        }
+        .Err(e) => {
+            if e.kind is .Exists {
+                let _ = remove_quiet(stage)
+                return false
+            }
+            if e.kind is .NotFound {
+                let shard_dir = std.path.parent(dest.clone()) catch { NotFound => cache_dir.clone() }
+                std.sys.Fs.make_dir_all(shard_dir)?
+                let link2: Result<(), std.sys.IoError> = try std.sys.Fs.link_os(stage_os, dest_os)
+                match link2 {
+                    .Ok(_) => {
+                        let _ = remove_quiet(stage)
+                        return cloned
+                    }
+                    .Err(e2) => {
+                        if e2.kind is .Exists {
+                            let _ = remove_quiet(stage)
+                            return false
+                        }
+                        // Fallback to rename if filesystem doesn't support hardlinks
+                        std.sys.Fs.rename(stage, dest)?
+                        return cloned
+                    }
+                }
+            }
+            // Fallback to rename on filesystems without hardlink support (e.g. FAT/exFAT/FUSE)
+            if std.sys.Fs.exists(dest.clone()) catch { std.sys.IoError { .. } => false } {
+                let _ = remove_quiet(stage)
+                return false
+            }
+            std.sys.Fs.rename(stage, dest)?
+            cloned
+        }
+    }
+}
+
+/// Computes a fast 4 KiB head + 4 KiB tail BLAKE3 prefix hash for pre-filtering same-size files
+/// without reading the entire file.
+pub fn cas_quick_prefix_hash(path: str, file_size: u64, mut buf: std.bytes.Bytes) -> Option<str> needs { std.sys.Fs } {
+    let fd_opt: Option<std.os.Fd> = try {
+        .Some(std.sys.Fs.open(path, .ReadNonBlockNoFollow)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(fd) = fd_opt else { return .None }
+    defer std.sys.Fs.close_quiet(move fd)
+
+    let hasher = std.hash.Blake3.new()
+    buf.clear()
+    let n1 = std.sys.Fs.read_at(fd, 0u64, 4_096u64, mut buf) catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    hasher.update(buf.view_of())
+    if file_size > 4_096u64 {
+        let tail_off = if file_size > 8_192u64 { file_size - 4_096u64 } else { n1 }
+        buf.clear()
+        let _ = std.sys.Fs.read_at(fd, tail_off, 4_096u64, mut buf) catch {
+            std.sys.IoError { .. } => return .None,
+        }
+        hasher.update(buf.view_of())
+    }
+    .Some(hex_encode(hasher.finish()))
+}
+
 /// Atomically ingests the file open as `src_fd` into `<cache>/blobs/<xx>/<hash>`.
-/// When `prefer_clone` is true, attempts zero-copy CoW cloning (`fclonefileat`) first, falling
-/// back to streaming copy when cross-volume or unsupported.
-/// Returns `true` if the blob was cloned CoW from `src_fd` (so `src_fd` already shares extents!),
-/// or `false` if copied or already existed.
 pub fn cas_ingest_from_fd(
     cache_dir: str,
     src_fd: std.os.Fd,
@@ -110,46 +323,9 @@ pub fn cas_ingest_from_fd(
     executable: bool,
     mut seq: u64,
 ) -> bool needs { std.sys.Fs, Platform } fails { std.sys.IoError } {
-    let dest = cas_blob_path(cache_dir.clone(), hash_hex.clone())
-    if std.sys.Fs.exists(dest.clone())? {
-        return false
-    }
-
-    let shard_dir = std.path.parent(dest.clone()) catch { NotFound => cache_dir.clone() }
-    std.sys.Fs.make_dir_all(shard_dir)?
-    let tmp_dir = std.path.join(cache_dir.clone(), "tmp")
-    std.sys.Fs.make_dir_all(tmp_dir.clone())?
-
     seq += 1
-    let pid = Platform.current_pid()
-    let stage = std.path.join(tmp_dir, "ingest-$pid-$seq")
-    let _ = remove_quiet(stage)
-    errdefer {
-        let _ = remove_quiet(stage)
-    }
-
-    let cloned = if prefer_clone {
-        Platform.clone_fd_to_path(src_fd, stage)?
-    } else {
-        false
-    }
-    if !cloned {
-        copy_fd_to_new_file(src_fd, stage)?
-    }
-
-    // Mark CAS blob read-only (0555 if executable so apphosts/binaries remain runnable in hardlink/symlink modes, else 0444).
-    let blob_mode: u32 = if executable { 0o555u32 } else { 0o444u32 }
-    let _ = try { Platform.set_mode(stage, blob_mode)?; true } catch {
-        std.sys.IoError { .. } => false,
-    }
-
-    // Publish atomically; if another process won the race, clean up our stage cleanly.
-    if std.sys.Fs.exists(dest)? {
-        let _ = remove_quiet(stage)
-        return false
-    }
-    std.sys.Fs.rename(stage, dest)?
-    cloned
+    let buf = std.bytes.Bytes.with_capacity(HASH_CHUNK_BYTES)
+    cas_ingest_from_fd_seq(cache_dir, src_fd, hash_hex, prefer_clone, executable, seq, mut buf)?
 }
 
 /// Reads `<cache>/worktrees.toml` registry of worktrees using this cache.
@@ -363,6 +539,247 @@ pub fn cas_verify(cache_dir: str) -> VerifyReport needs { std.sys.Fs, Platform }
                     rep.worktree_extents_shared += 1
                 }
             }
+        }
+    }
+    rep
+}
+
+priv struct VerifyBlobJob {
+    path: str
+    expected_hash: str
+}
+
+priv struct VerifyBlobWorkerOut {
+    ok: u64
+    corrupt: u64
+    bytes: u64
+    corrupt_hashes: Vec<str>
+    blob_phys: Vec<(str, u64)>
+    blob_inodes: Vec<(str, u64, u64)>
+}
+
+priv struct VerifyLinkJob {
+    abs_path: str
+    hash: str
+    blob_path: str
+}
+
+priv struct VerifyLinkWorkerOut {
+    checked: u64
+    shared: u64
+}
+
+/// Multi-threaded integrity verification for `litlink verify`.
+/// Hashes all CAS blobs in parallel reusing 512 KiB buffers, captures each blob's APFS physical
+/// offset / inode on the same open fd, then verifies all worktree links in parallel with zero
+/// redundant blob opens.
+pub fn cas_verify_parallel(
+    cache_dir: str,
+) -> VerifyReport needs { std.sys.Fs, Platform, std.tasks.Tasks } {
+    let rep = VerifyReport {}
+    let blob_jobs: Vec<VerifyBlobJob> = []
+    let blobs_dir = std.path.join(cache_dir.clone(), "blobs")
+    let shards = std.sys.Fs.list(blobs_dir.clone()) catch {
+        std.sys.IoError { .. } => return rep,
+    }
+    for shard in shards {
+        if !(shard.kind is .Dir) {
+            continue
+        }
+        let sdir = std.path.join(blobs_dir.clone(), shard.name)
+        let files = std.sys.Fs.list(sdir.clone()) catch {
+            std.sys.IoError { .. } => continue,
+        }
+        for f in files {
+            if !(f.kind is .File) {
+                continue
+            }
+            blob_jobs.push(VerifyBlobJob {
+                path: std.path.join(sdir.clone(), f.name.clone()),
+                expected_hash: f.name.clone(),
+            })
+        }
+    }
+    rep.blobs_checked = blob_jobs.len()
+
+    let width = std.tasks.Tasks.width()
+    let workers: u64 = if width < 1u64 { 1u64 } else if width > 12u64 { 12u64 } else { width }
+
+    let blob_phys_map: Map<str, u64> = Map.new()
+    let blob_dev_map: Map<str, u64> = Map.new()
+    let blob_ino_map: Map<str, u64> = Map.new()
+
+    if !blob_jobs.is_empty() {
+        let n_w = if blob_jobs.len() < workers { blob_jobs.len() } else { workers }
+        let cursor = std.sync.Atomic.new(0u64)
+        let jobs_ref = blob_jobs.view_of()
+        let results_mx = std.sync.Mutex.new(Vec.new<VerifyBlobWorkerOut>())
+        scope {
+            let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+            for _ in 0..n_w {
+                let t = fork {
+                    let buf = std.bytes.Bytes.with_capacity(HASH_CHUNK_BYTES)
+                    let out = VerifyBlobWorkerOut {
+                        ok: 0,
+                        corrupt: 0,
+                        bytes: 0,
+                        corrupt_hashes: [],
+                        blob_phys: [],
+                        blob_inodes: [],
+                    }
+                    loop {
+                        let idx = cursor.fetch_add(1u64, .Relaxed)
+                        if idx >= jobs_ref.len() {
+                            break
+                        }
+                        let job = jobs_ref[idx]
+                        let fd_opt: Option<std.os.Fd> = try {
+                            .Some(std.sys.Fs.open(job.path.clone(), .ReadNonBlockNoFollow)?)
+                        } catch {
+                            std.sys.IoError { .. } => .None,
+                        }
+                        let .Some(fd) = fd_opt else {
+                            out.corrupt += 1
+                            out.corrupt_hashes.push(job.expected_hash.clone())
+                            continue
+                        }
+                        let fst_opt: Option<std.sys.Stat> = try {
+                            .Some(std.sys.Fs.stat_fd(fd)?)
+                        } catch {
+                            std.sys.IoError { .. } => .None,
+                        }
+                        let phys_opt = Platform.physical_offset(fd)
+                        let res: Option<(str, u64)> = try {
+                            .Some(cas_hash_fd_buf(fd, mut buf)?)
+                        } catch {
+                            std.sys.IoError { .. } => .None,
+                        }
+                        std.sys.Fs.close_quiet(move fd)
+                        let .Some((actual, nbytes)) = res else {
+                            out.corrupt += 1
+                            out.corrupt_hashes.push(job.expected_hash.clone())
+                            continue
+                        }
+                        if actual == job.expected_hash {
+                            out.ok += 1
+                            out.bytes += nbytes
+                            if phys_opt is .Some(po) && po != 0u64 {
+                                out.blob_phys.push((actual.clone(), po))
+                            }
+                            if fst_opt is .Some(fst) && fst.inode != 0u64 {
+                                out.blob_inodes.push((actual, fst.dev, fst.inode))
+                            }
+                        } else {
+                            out.corrupt += 1
+                            out.corrupt_hashes.push(job.expected_hash.clone())
+                        }
+                    }
+                    results_mx.with { mut v => v.push(out) }
+                }
+                tasks.push(move t)
+            }
+            for t in move tasks {
+                std.tasks.Task.join_ok(move t)
+            }
+        }
+        let all_out = std.sync.Mutex.into_inner(move results_mx)
+        for o in all_out {
+            rep.blobs_ok += o.ok
+            rep.blobs_corrupt += o.corrupt
+            rep.bytes_verified += o.bytes
+            for ch in o.corrupt_hashes {
+                rep.corrupt_hashes.push(ch.clone())
+            }
+            for bp in o.blob_phys {
+                blob_phys_map.insert(bp.0.clone(), bp.1)
+            }
+            for bi in o.blob_inodes {
+                blob_dev_map.insert(bi.0.clone(), bi.1)
+                blob_ino_map.insert(bi.0.clone(), bi.2)
+            }
+        }
+    }
+
+    // Collect worktree link verification jobs
+    let link_jobs: Vec<VerifyLinkJob> = []
+    let worktrees = cas_list_worktrees(cache_dir.clone())
+    for wt in worktrees {
+        let wt_exists = std.sys.Fs.exists(wt.root) catch { std.sys.IoError { .. } => false }
+        if !wt_exists {
+            continue
+        }
+        let idx = StateIndex.load(cas_state_index_path(cache_dir.clone(), wt.id))
+        let keys = idx.entries.keys_view()
+        for i in 0..keys.len() {
+            let rel = keys[i]
+            let .Some(e) = idx.entries.get_view(rel) else { continue }
+            link_jobs.push(VerifyLinkJob {
+                abs_path: std.path.join(wt.root.clone(), rel.clone()),
+                hash: e.hash.clone(),
+                blob_path: cas_blob_path(cache_dir.clone(), e.hash.clone()),
+            })
+        }
+    }
+
+    if !link_jobs.is_empty() {
+        let n_w = if link_jobs.len() < workers { link_jobs.len() } else { workers }
+        let cursor = std.sync.Atomic.new(0u64)
+        let ljobs_ref = link_jobs.view_of()
+        let lres_mx = std.sync.Mutex.new(Vec.new<VerifyLinkWorkerOut>())
+        scope {
+            let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+            for _ in 0..n_w {
+                let t = fork {
+                    let out = VerifyLinkWorkerOut { checked: 0, shared: 0 }
+                    loop {
+                        let idx = cursor.fetch_add(1u64, .Relaxed)
+                        if idx >= ljobs_ref.len() {
+                            break
+                        }
+                        let lj = ljobs_ref[idx]
+                        let has_blob = (blob_ino_map.get_view(lj.hash) is .Some(_))
+                            || (blob_phys_map.get_view(lj.hash) is .Some(_))
+                        if !has_blob {
+                            let ok = std.sys.Fs.exists(lj.blob_path.clone()) catch { std.sys.IoError { .. } => false }
+                            if !ok {
+                                continue
+                            }
+                        }
+                        let wt_st = std.sys.Fs.lstat(lj.abs_path.clone()) catch { std.sys.IoError { .. } => continue }
+                        out.checked += 1
+                        if wt_st.kind is .Symlink {
+                            let target_opt: Option<str> = try { .Some(std.sys.Fs.read_link(lj.abs_path.clone())?) } catch { std.sys.IoError { .. } => .None }
+                            if target_opt is .Some(target) && target == lj.blob_path {
+                                out.shared += 1
+                            }
+                        } else if blob_dev_map.get_view(lj.hash) is .Some(bdev)
+                            && blob_ino_map.get_view(lj.hash) is .Some(bino)
+                            && wt_st.dev == bdev
+                            && wt_st.inode == bino
+                            && wt_st.inode != 0u64
+                        {
+                            out.shared += 1
+                        } else if wt_st.kind is .File {
+                            if blob_phys_map.get_view(lj.hash) is .Some(b_off) && b_off != 0u64 {
+                                let wt_off = query_file_phys_offset(lj.abs_path.clone())
+                                if wt_off is .Some(a) && a == b_off {
+                                    out.shared += 1
+                                }
+                            }
+                        }
+                    }
+                    lres_mx.with { mut v => v.push(out) }
+                }
+                tasks.push(move t)
+            }
+            for t in move tasks {
+                std.tasks.Task.join_ok(move t)
+            }
+        }
+        let all_l = std.sync.Mutex.into_inner(move lres_mx)
+        for o in all_l {
+            rep.worktree_links_checked += o.checked
+            rep.worktree_extents_shared += o.shared
         }
     }
     rep

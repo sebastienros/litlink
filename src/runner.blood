@@ -15,7 +15,9 @@ pub fn run_wrapped_command(
     std.sys.Process,
     std.sys.Stdio,
     std.os.Libc,
+    walk.DarwinBulkSys,
     Platform,
+    std.tasks.Tasks,
 } fails { std.sys.IoError } {
     if cmd_args.is_empty() {
         std.sys.Stdio.eprintln("litlink run: missing command after '--'")
@@ -178,9 +180,9 @@ pub fn run_wrapped_command(
     // Reload tracked index in case the command was a git command
     let _ = eng.filter.reload_tracked_if_changed()
 
-    // Final sweep of all remaining pending paths (or full sync on kernel overflow)
+    // Final sweep of all remaining pending paths (or parallel full sync on kernel overflow)
     if had_overflow {
-        let _ = sync_worktree(mut eng)?
+        let _ = sync_worktree_with_progress(mut eng, false, "")?
     } else {
         let final_paths: Vec<str> = []
         let keys = pending.keys_view()

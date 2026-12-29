@@ -28,11 +28,15 @@ litlink cache info [--cache <dir>] [--json]
 
 ## `litlink sync`
 
-Scans one or more worktrees on demand (including hidden and gitignored directories like `bin/` and `obj/`, while pruning `.git/` and `<cache_dir>`) and deduplicates eligible files.
+Scans one or more worktrees in parallel across worker threads (including hidden and gitignored directories like `bin/` and `obj/`, while pruning `.git/`, `<cache_dir>`, and nested worktrees like `.claude/worktrees/*`) and deduplicates eligible files.
 
 ```sh
-litlink sync [path...] [--cache <dir>] [--mode <mode>] [--min-size <size>] [--all-files] [--all-worktrees] [--dry-run] [--json] [--quiet]
+litlink sync [path...] [--cache <dir>] [--mode <mode>] [--min-size <size>] [--all-files] [--all-worktrees] [--jobs <N>] [--skip-singletons] [--dry-run] [--json] [--quiet]
 ```
+
+- `--jobs, -j <N>`: Number of parallel worker threads (default: auto, up to 12).
+- `--skip-singletons`: Skip hashing unique-size (and large unique head+tail prefix) files absent from cache.
+- Shows a live TTY progress spinner (`stderr`, suppressed with `--quiet` or `--json`) and per-worktree completion lines when syncing multiple worktrees.
 
 Alias: `litlink dedup`.
 

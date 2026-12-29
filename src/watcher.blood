@@ -136,7 +136,9 @@ pub fn run_watcher(
     std.sys.Signals,
     std.sys.Stdio,
     std.os.Libc,
+    walk.DarwinBulkSys,
     Platform,
+    std.tasks.Tasks,
 } fails { ConfigError, std.sys.IoError } {
     if initial_roots.is_empty() {
         std.sys.Stdio.eprintln("litlink watch: no directories to watch")

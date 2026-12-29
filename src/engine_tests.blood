@@ -134,3 +134,81 @@ test "sync_worktree skips nested worktree directory and prunes stale nested inde
         assert std.sys.Fs.lstat("/repo/.claude/worktrees/child/bin/Child.dll")?.kind is .File
     }
 }
+
+test "StateIndex writes compact LLIDX2 binary and transparently reads legacy v1 text" {
+    provide { std.sys.MemFs } {
+        let h = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        // 1. Write legacy v1 text file and confirm StateIndex.load reads it
+        let v1 = "litlink-idx-v1\n17\t99\t0\t65536\t1798521798510529739\t-123456789\tclone\t$h\tbin/Legacy.dll\n"
+        std.sys.Fs.make_dir_all("/idx-test")?
+        std.sys.Fs.write("/idx-test/legacy.idx", std.bytes.of_str(v1))?
+
+        let loaded_v1 = StateIndex.load("/idx-test/legacy.idx")
+        assert loaded_v1.entries.len() == 1
+        let .Some(e1) = loaded_v1.entries.get_view("bin/Legacy.dll") else { assert false; return }
+        assert e1.dev == 17 && e1.ino == 99 && e1.size == 65536
+        assert e1.mtime_ns == 1798521798510529739i64
+        assert e1.ctime_ns == -123456789i64
+        assert e1.mode == .Clone
+        assert e1.hash == h
+
+        // 2. Save in binary LLIDX2 format and verify magic + round-trip
+        loaded_v1.dirty = true
+        loaded_v1.save()?
+        let raw = std.bytes.Bytes.new()
+        std.sys.Fs.read_into("/idx-test/legacy.idx", mut raw)?
+        assert raw.len() >= 12 && raw.view_of()[0] == 'L' && raw.view_of()[5] == '2'
+
+        let loaded_v2 = StateIndex.load("/idx-test/legacy.idx")
+        assert loaded_v2.entries.len() == 1
+        let .Some(e2) = loaded_v2.entries.get_view("bin/Legacy.dll") else { assert false; return }
+        assert e2.dev == 17 && e2.ino == 99 && e2.size == 65536
+        assert e2.mtime_ns == 1798521798510529739i64
+        assert e2.ctime_ns == -123456789i64
+        assert e2.mode == .Clone
+        assert e2.hash == h
+        assert loaded_v2.match_bulk_meta("bin/Legacy.dll", 99, 65536, 1798521798510529739i64) == .Some(h)
+    }
+}
+
+test "sync_worktree_parallel deduplicates size buckets and respects skip_singletons" {
+    provide { std.sys.SystemStdio, std.sys.MemFs, Platform.Virtual, std.sys.Clock.Fixed, std.os.Libc, walk.DarwinBulkSys, std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/pwt/bin/a")?
+        std.sys.Fs.make_dir_all("/pwt/bin/b")?
+        let dup = std.bytes.Bytes.with_capacity(40_000)
+        for i in 0..40_000u64 { dup.push_byte(((i * 11 + 3) & 0xff).to_u8()) }
+        let dup_vec = std.bytes.Bytes.into_vec(dup)
+        let uniq = std.bytes.Bytes.with_capacity(55_555)
+        for i in 0..55_555u64 { uniq.push_byte(((i * 17 + 5) & 0xff).to_u8()) }
+        let uniq_vec = std.bytes.Bytes.into_vec(uniq)
+
+        std.sys.Fs.write("/pwt/bin/a/Dup.dll", dup_vec.clone())?
+        std.sys.Fs.write("/pwt/bin/b/Dup.dll", dup_vec.clone())?
+        std.sys.Fs.write("/pwt/bin/a/Unique.dll", uniq_vec)?
+
+        let cfg = Config.default()
+        cfg.cache_dir = "/pcache"
+        cfg.mode = .Symlink
+        cfg.min_size = 32_768
+        let repo = RepoContext {
+            is_git: false,
+            is_bare: false,
+            worktree_root: "/pwt",
+            main_root: "/pwt",
+            git_dir: "",
+            common_dir: "",
+            worktree_id: compute_worktree_id("/pwt"),
+        }
+        let eng = WorktreeEngine.open(repo, cfg, false)?
+        let cat = CasCatalog.load("/pcache")
+        let st = sync_worktree_parallel(mut eng, mut cat, false, "pwt", 4, true)?
+        assert st.deduplicated == 2
+        assert st.skipped_excluded == 1
+        assert st.errors == 0
+        // Unique singleton was skipped (not symlinked, not in CAS)
+        assert std.sys.Fs.lstat("/pwt/bin/a/Unique.dll")?.kind is .File
+        let rep = cas_verify_parallel("/pcache")
+        assert rep.blobs_checked == 1 && rep.blobs_ok == 1 && rep.blobs_corrupt == 0
+        assert rep.worktree_links_checked == 2 && rep.worktree_extents_shared == 2
+    }
+}

@@ -1,7 +1,7 @@
 namespace litlink
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.os.Libc, PosixSys, Platform.Live } {
+    provide { std.sys.Host, std.os.Libc, walk.DarwinBulkSys, PosixSys, Platform.Live, std.tasks.PoolTasks } {
         let args = std.os.args()
         try {
             dispatch_cli(args.view_of())?

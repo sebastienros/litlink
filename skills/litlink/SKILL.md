@@ -101,8 +101,11 @@ litlink run -- dotnet build
 # Preview potential savings without modifying anything
 litlink sync --all-worktrees --dry-run
 
-# Deduplicate all linked worktrees now
+# Deduplicate all linked worktrees in parallel (auto-sized worker pool; add -j N to cap threads)
 litlink sync --all-worktrees
+
+# Skip hashing unique-size / unique-prefix files absent from cache (faster when all worktrees are built)
+litlink sync --all-worktrees --skip-singletons
 ```
 
 ---

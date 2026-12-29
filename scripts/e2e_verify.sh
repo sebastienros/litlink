@@ -69,8 +69,8 @@ assert d['mode'] == 'clone', f'expected clone mode, got {d}'
 assert d['cached_new'] == 1, f'expected 1 cached_new, got {d}'
 assert d['deduplicated'] == 2, f'expected 2 deduplicated, got {d}'
 assert d['bytes_saved'] == 524288, f'expected 524288 bytes saved, got {d}'
-assert d['skipped_small'] == 9, f'expected 9 skipped_small (3 tiny.json + 3 README.md + 3 .gitignore), got {d}'
-assert d['skipped_tracked'] >= 3, f'expected >=3 skipped_tracked, got {d}'
+assert d['skipped_small'] == 3, f'expected 3 skipped_small (3 tiny.json), got {d}'
+assert d['skipped_tracked'] == 9, f'expected 9 skipped_tracked (3 tracked_large.bin + 3 README.md + 3 .gitignore skipped before lstat), got {d}'
 assert d['errors'] == 0, f'unexpected errors: {d}'
 "
 
@@ -404,9 +404,23 @@ NESTED_SYNC_ERR="$("$LITLINK" sync --all-worktrees 2>&1 >/dev/null)"
 echo "$NESTED_SYNC_ERR"
 echo "$NESTED_SYNC_ERR" | grep -q "✓ \[1/2\]" || fail "6: missing per-worktree progress line in sync --all-worktrees"
 
-# Verify parent state index has ZERO entries under .claude/worktrees/
+# Verify parent state index (binary LLIDX2 format) has ZERO entries under .claude/worktrees/
 python3 -c "
-import glob, os
+import os, struct
+def read_llidx2(path):
+    raw = open(path, 'rb').read()
+    assert raw[:8] == b'LLIDX2\x00\x00', f'expected LLIDX2 binary header in {path}, got {raw[:16]!r}'
+    count = struct.unpack_from('<I', raw, 8)[0]
+    pos = 12
+    rels = []
+    for _ in range(count):
+        pos += 48 + 1 + 32  # 6x u64/i64 + mode + 32B digest
+        plen = struct.unpack_from('<I', raw, pos)[0]
+        pos += 4
+        rels.append(raw[pos:pos+plen].decode('utf-8'))
+        pos += plen
+    return rels
+
 cache = '$TMP_ROOT/nested-repo/.git/litlink'
 wts = {}
 for line in open(f'{cache}/worktrees.toml'):
@@ -416,10 +430,10 @@ for line in open(f'{cache}/worktrees.toml'):
     wts[root] = wid
 parent_root = os.path.realpath('$TMP_ROOT/nested-repo')
 child_root = os.path.realpath('$TMP_ROOT/nested-repo/.claude/worktrees/child-a')
-p_lines = [l for l in open(f'{cache}/state/{wts[parent_root]}.idx') if not l.startswith('litlink-idx')]
-c_lines = [l for l in open(f'{cache}/state/{wts[child_root]}.idx') if not l.startswith('litlink-idx')]
-assert len(p_lines) == 1 and '.claude/worktrees/' not in p_lines[0], f'parent leaked nested worktree entries: {p_lines}'
-assert len(c_lines) == 1 and 'bin/Shared.dll' in c_lines[0], f'child missing own entry: {c_lines}'
+p_rels = read_llidx2(f'{cache}/state/{wts[parent_root]}.idx')
+c_rels = read_llidx2(f'{cache}/state/{wts[child_root]}.idx')
+assert p_rels == ['bin/Shared.dll'], f'parent leaked nested worktree entries: {p_rels}'
+assert c_rels == ['bin/Shared.dll'], f'child missing own entry: {c_rels}'
 "
 
 NESTED_VERIFY="$("$LITLINK" verify)"

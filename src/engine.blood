@@ -69,6 +69,7 @@ pub struct WorktreeEngine {
     pub stats: DedupStats
     pub seq: u64
     pub dry_run: bool
+    pub hash_buf: std.bytes.Bytes
 }
 
 pub fn WorktreeEngine.open(
@@ -93,6 +94,7 @@ pub fn WorktreeEngine.open(
         stats: DedupStats {},
         seq: 0,
         dry_run: dry_run,
+        hash_buf: std.bytes.Bytes.with_capacity(HASH_CHUNK_BYTES),
     }
     if !dry_run {
         let _ = eng.prune_internal_index_entries()
@@ -141,6 +143,13 @@ pub fn WorktreeEngine.process_path(
         return .Done
     }
 
+    // Fast path: skip Git-tracked files BEFORE issuing lstat when no explicit include globs
+    if eng.filter.skip_tracked && eng.filter.include_globs.is_empty() && eng.filter.tracked.contains(rel_path) {
+        eng.stats.scanned += 1
+        eng.stats.skipped_tracked += 1
+        return .Done
+    }
+
     let st_res: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.lstat(abs_path.clone())
     let st = match st_res {
         .Ok(s) => s,
@@ -179,15 +188,24 @@ pub fn WorktreeEngine.process_path(
         }
     }
 
-    let outcome = dedup_single_file(
+    eng.seq += 1
+    let empty_cat = CasCatalog.empty()
+    let local_blobs: Map<str, u64> = Map.new()
+    let res = dedup_single_file_fast(
         abs_path,
-        rel_path,
+        .Some(st),
         eng.cfg.cache_dir.clone(),
         eng.effective_mode,
-        mut eng.index,
-        mut eng.seq,
+        empty_cat,
+        mut local_blobs,
+        eng.seq,
         eng.dry_run,
+        mut eng.hash_buf,
     )
+    if move res.entry is .Some(e) {
+        eng.index.record_entry(rel_path, move e)
+    }
+    let outcome = res.outcome
     match outcome {
         .AlreadyDeduped => {
             eng.stats.already_deduped += 1
