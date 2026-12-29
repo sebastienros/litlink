@@ -57,6 +57,7 @@ Options:
 - `--daemon`: Detach into a background process with exclusive `<cache>/daemon.lock`, PID file `<cache>/daemon.pid`, and log `<cache>/daemon.log`.
 - `--status`: Prints daemon running state, PID, cache path, and log path (exit `0` if running, `1` if stopped).
 - `--stop`: Sends `SIGTERM` to the active daemon and waits for clean shutdown and `StateIndex` flush.
+- `--verbose` / `-v`: Also log each individual deduplicated or cached file path in addition to the periodic `[HH:MM:SS]` activity summaries.
 
 ## `litlink run`
 

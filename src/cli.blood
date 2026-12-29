@@ -31,6 +31,7 @@ pub fn print_help() needs { std.sys.Stdio } fails { std.sys.IoError } {
           --settle-ms <ms>       Quiet window before replacing a modified file (default: 300)
           --dry-run              Compute savings without modifying files or cache
           --json                 Emit machine-readable JSON output (`sync`, `stats`)
+          --verbose, -v          Log every deduplicated/cached file path in `watch`
           --quiet, -q            Suppress progress output on stderr
 
         EXAMPLES:
@@ -364,6 +365,7 @@ priv fn cmd_watch(args: [str]) -> u8 needs {
     let daemon_child = false
     let stop_daemon = false
     let status_daemon = false
+    let verbose = false
     let quiet = false
     let paths: Vec<str> = []
     let forward_args: Vec<str> = []
@@ -415,6 +417,10 @@ priv fn cmd_watch(args: [str]) -> u8 needs {
         } else if a == "--status" {
             status_daemon = true
             i += 1
+        } else if a == "--verbose" || a == "-v" {
+            verbose = true
+            forward_args.push(a.clone())
+            i += 1
         } else if a == "--quiet" || a == "-q" {
             quiet = true
             forward_args.push(a.clone())
@@ -462,6 +468,7 @@ priv fn cmd_watch(args: [str]) -> u8 needs {
         all_worktrees,
         initial_sync,
         daemon_child,
+        verbose,
         quiet,
     )?
 }

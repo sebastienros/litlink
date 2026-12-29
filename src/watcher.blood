@@ -72,6 +72,7 @@ pub fn run_watcher(
     watch_all_worktrees: bool,
     initial_sync: bool,
     write_pidfile: bool,
+    verbose: bool,
     quiet: bool,
 ) -> u8 needs {
     std.sys.Fs,
@@ -148,10 +149,32 @@ pub fn run_watcher(
         engines.push(eng)
     }
 
+    // Print startup banner IMMEDIATELY before initial sync so the terminal never looks hung
+    if !quiet {
+        let eff = if engines.is_empty() { base_cfg.mode } else { engines[0].effective_mode }
+        let ts = format_local_hms()
+        std.sys.Stdio.eprintln(
+            "[$ts] litlink: starting watch on ${engines.len()} worktree(s) [mode=${eff.as_str()}, cache=${base_cfg.cache_dir}, min_size=${format_bytes(base_cfg.min_size)}, settle=${base_cfg.settle_ms}ms]"
+        )
+        for i in 0..engines.len() {
+            std.sys.Stdio.eprintln("  - ${engines[i].repo.worktree_root}")
+        }
+    }
+
     // Optional initial sync so existing build files are deduplicated immediately
     if initial_sync {
         for i in 0..engines.len() {
-            let _ = sync_worktree(mut engines[i])?
+            if !quiet {
+                let ts = format_local_hms()
+                std.sys.Stdio.eprintln("[$ts] syncing [${i + 1}/${engines.len()}] ${engines[i].repo.worktree_root} ...")
+            }
+            let st = sync_worktree_with_progress(mut engines[i], !quiet)?
+            if !quiet {
+                let ts = format_local_hms()
+                std.sys.Stdio.eprintln(
+                    "[$ts] synced [${i + 1}/${engines.len()}] ${engines[i].repo.worktree_root} (scanned=${st.scanned}, deduped=${st.deduplicated}, cached=${st.cached_new}, already=${st.already_deduped}, saved=${format_bytes(st.bytes_saved)})"
+                )
+            }
         }
     }
 
@@ -178,10 +201,8 @@ pub fn run_watcher(
     }
 
     if !quiet {
-        let eff = if engines.is_empty() { base_cfg.mode } else { engines[0].effective_mode }
-        std.sys.Stdio.eprintln(
-            "litlink: watching ${engines.len()} worktree(s) [mode=${eff.as_str()}, cache=${base_cfg.cache_dir}, min_size=${format_bytes(base_cfg.min_size)}, settle=${base_cfg.settle_ms}ms]"
-        )
+        let ts = format_local_hms()
+        std.sys.Stdio.eprintln("[$ts] watching ${engines.len()} worktree(s) live (Ctrl-C to stop)")
     }
 
     // Listen for SIGINT / SIGTERM for clean shutdown
@@ -194,8 +215,22 @@ pub fn run_watcher(
     let batch: Vec<watch.Event> = []
     let overflows: Vec<watch.Overflow> = []
     let settle_ns: u64 = base_cfg.settle_ms * 1_000_000
-    let last_flush_ns: u64 = std.sys.Clock.now()
-    let flush_interval_ns: u64 = 2_000_000_000 // 2 seconds
+    let start_ns: u64 = std.sys.Clock.now()
+    let last_flush_ns: u64 = start_ns
+    let last_report_ns: u64 = start_ns
+    let flush_interval_ns: u64 = 2_000_000_000        // 2 seconds
+    let active_report_ns: u64 = 2_000_000_000         // 2 seconds when active
+    let idle_heartbeat_ns: u64 = 30_000_000_000       // 30 seconds when idle
+
+    // Rolling delta counters since last status line
+    let win_events: u64 = 0
+    let win_deduped: u64 = 0
+    let win_saved: u64 = 0
+    let win_cached: u64 = 0
+    let win_cached_bytes: u64 = 0
+    let win_deleted: u64 = 0
+    let win_retries: u64 = 0
+    let win_busy: u64 = 0
 
     loop {
         // Check termination signals
@@ -221,7 +256,11 @@ pub fn run_watcher(
             for ov in overflows {
                 if root_id_to_engine.lookup(ov.root_id) is .Some(ei) {
                     if ei < engines.len() {
-                        let _ = sync_worktree(mut engines[ei]) catch {
+                        if !quiet {
+                            let ts = format_local_hms()
+                            std.sys.Stdio.eprintln("[$ts] event queue overflow — rescanning ${engines[ei].repo.worktree_root}")
+                        }
+                        let _ = sync_worktree_with_progress(mut engines[ei], !quiet) catch {
                             std.sys.IoError { .. } => DedupStats {},
                         }
                     }
@@ -249,9 +288,11 @@ pub fn run_watcher(
                 if engines[ei].filter.is_internal_path(p, rel) {
                     continue
                 }
+                win_events += 1
                 if ev.kind is .Delete {
                     engines[ei].index.remove(rel)
                     let _ = pending.remove(p)
+                    win_deleted += 1
                 } else {
                     pending.insert(p.clone(), PendingItem {
                         due_ns: now_ns + settle_ns,
@@ -278,7 +319,8 @@ pub fn run_watcher(
                             root_id_to_engine.insert(rid, idx_new)
                         }
                         if !quiet {
-                            std.sys.Stdio.eprintln("litlink: auto-attached new worktree $wt")
+                            let ts = format_local_hms()
+                            std.sys.Stdio.eprintln("[$ts] auto-attached new worktree $wt")
                         }
                     }
                 }
@@ -306,18 +348,34 @@ pub fn run_watcher(
                 let .Some(ei) = find_engine_for_path(engines.view_of(), p.clone()) else {
                     continue
                 }
+                let prev_deduped = engines[ei].stats.deduplicated
                 let prev_saved = engines[ei].stats.bytes_saved
+                let prev_cached = engines[ei].stats.cached_new
+                let prev_cached_bytes = engines[ei].stats.bytes_cached_new
                 let disp = engines[ei].process_path(p.clone())
                 match disp {
                     .Done => {
-                        let delta = engines[ei].stats.bytes_saved - prev_saved
-                        if !quiet && delta > 0 {
-                            std.sys.Stdio.eprintln("litlink: deduped $p (saved ${format_bytes(delta)})")
+                        let d_dedup = engines[ei].stats.deduplicated - prev_deduped
+                        let d_saved = engines[ei].stats.bytes_saved - prev_saved
+                        let d_cached = engines[ei].stats.cached_new - prev_cached
+                        let d_cbytes = engines[ei].stats.bytes_cached_new - prev_cached_bytes
+                        win_deduped += d_dedup
+                        win_saved += d_saved
+                        win_cached += d_cached
+                        win_cached_bytes += d_cbytes
+                        if verbose && !quiet {
+                            let ts = format_local_hms()
+                            if d_dedup > 0 {
+                                std.sys.Stdio.eprintln("[$ts] deduped $p (saved ${format_bytes(d_saved)})")
+                            } else if d_cached > 0 {
+                                std.sys.Stdio.eprintln("[$ts] cached $p (${format_bytes(d_cbytes)})")
+                            }
                         }
                     }
                     .RetryBusy | .RetryModified => {
                         if attempts < base_cfg.max_retries {
                             engines[ei].stats.retries += 1
+                            win_retries += 1
                             let backoff_ns = retry_backoff_ms(attempts) * 1_000_000
                             pending.insert(p, PendingItem {
                                 due_ns: now_ns + backoff_ns,
@@ -325,12 +383,75 @@ pub fn run_watcher(
                             })
                         } else if disp is .RetryBusy {
                             engines[ei].stats.deferred_busy += 1
+                            win_busy += 1
                             if !quiet {
-                                std.sys.Stdio.eprintln("litlink: skipped busy path after retries: $p")
+                                let ts = format_local_hms()
+                                std.sys.Stdio.eprintln("[$ts] skipped busy path after retries: $p")
                             }
                         }
                     }
                 }
+            }
+        }
+
+        // Periodic status refresh (every 2s when active; every 30s heartbeat when idle)
+        if !quiet {
+            let has_activity = win_deduped > 0 || win_cached > 0 || win_deleted > 0 || win_retries > 0 || win_busy > 0 || !pending.is_empty()
+            let due_active = has_activity && now_ns >= last_report_ns + active_report_ns
+            let due_idle = now_ns >= last_report_ns + idle_heartbeat_ns
+            if due_active || due_idle {
+                let tot = DedupStats {}
+                for i in 0..engines.len() {
+                    tot.add(engines[i].stats)
+                }
+                let ts = format_local_hms()
+                if has_activity {
+                    let msg = std.bytes.Bytes.new()
+                    msg.push_str("[$ts] ")
+                    let need_comma = false
+                    if win_deduped > 0 {
+                        msg.push_str("+${win_deduped} deduped (+${format_bytes(win_saved)})")
+                        need_comma = true
+                    }
+                    if win_cached > 0 {
+                        if need_comma { msg.push_str(", ") }
+                        msg.push_str("+${win_cached} cached (+${format_bytes(win_cached_bytes)})")
+                        need_comma = true
+                    }
+                    if win_deleted > 0 {
+                        if need_comma { msg.push_str(", ") }
+                        msg.push_str("-${win_deleted} removed")
+                        need_comma = true
+                    }
+                    if win_retries > 0 {
+                        if need_comma { msg.push_str(", ") }
+                        msg.push_str("${win_retries} retries")
+                        need_comma = true
+                    }
+                    if !pending.is_empty() {
+                        if need_comma { msg.push_str(", ") }
+                        msg.push_str("settling=${pending.len()}")
+                        need_comma = true
+                    }
+                    if !need_comma {
+                        msg.push_str("${win_events} event(s)")
+                    }
+                    msg.push_str(" | total: ${tot.deduplicated} deduped (${format_bytes(tot.bytes_saved)} saved), ${tot.cached_new} cached")
+                    std.sys.Stdio.eprintln(msg.to_str() ?? "")
+                } else {
+                    std.sys.Stdio.eprintln(
+                        "[$ts] idle — watching ${engines.len()} worktree(s) | total: ${tot.deduplicated} deduped (${format_bytes(tot.bytes_saved)} saved), ${tot.cached_new} cached"
+                    )
+                }
+                win_events = 0
+                win_deduped = 0
+                win_saved = 0
+                win_cached = 0
+                win_cached_bytes = 0
+                win_deleted = 0
+                win_retries = 0
+                win_busy = 0
+                last_report_ns = now_ns
             }
         }
 
@@ -350,8 +471,9 @@ pub fn run_watcher(
         total.add(engines[i].stats)
     }
     if !quiet {
+        let ts = format_local_hms()
         std.sys.Stdio.eprintln(
-            "litlink: stopped watcher (deduplicated=${total.deduplicated}, cached_new=${total.cached_new}, saved=${format_bytes(total.bytes_saved)}, retries=${total.retries}, deferred_busy=${total.deferred_busy})"
+            "[$ts] litlink: stopped watcher (deduplicated=${total.deduplicated}, cached_new=${total.cached_new}, saved=${format_bytes(total.bytes_saved)}, retries=${total.retries}, deferred_busy=${total.deferred_busy})"
         )
     }
     0
