@@ -82,12 +82,20 @@ jobs:
           "./${BIN}" --version
           "./${BIN}" help >/dev/null
 
-          SMOKE="smoke-test"
+          if [ -n "${RUNNER_TEMP:-}" ]; then
+            SMOKE_BASE="$RUNNER_TEMP"
+            if command -v cygpath >/dev/null 2>&1; then
+              SMOKE_BASE="$(cygpath -m "$SMOKE_BASE")"
+            fi
+            SMOKE="${SMOKE_BASE}/litlink-smoke"
+          else
+            SMOKE="$(mktemp -d)"
+          fi
           rm -rf "$SMOKE"
           trap 'rm -rf "$SMOKE"' EXIT
           mkdir -p "$SMOKE/wt1/bin" "$SMOKE/wt2/bin"
-          python3 -c "open('smoke-test/wt1/bin/App.dll', 'wb').write(b'A' * 65536)"
-          python3 -c "open('smoke-test/wt2/bin/App.dll', 'wb').write(b'A' * 65536)"
+          python3 -c "import os; open(os.path.join(r'$SMOKE', 'wt1', 'bin', 'App.dll'), 'wb').write(b'A' * 65536)"
+          python3 -c "import os; open(os.path.join(r'$SMOKE', 'wt2', 'bin', 'App.dll'), 'wb').write(b'A' * 65536)"
           "./${BIN}" cache create "$SMOKE/cache" --min-size 16KB
           "./${BIN}" sync "$SMOKE/wt1" "$SMOKE/wt2" --cache "$SMOKE/cache"
           "./${BIN}" verify --cache "$SMOKE/cache"

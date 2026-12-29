@@ -107,6 +107,7 @@ pub fn cas_ingest_from_fd(
     src_fd: std.os.Fd,
     hash_hex: str,
     prefer_clone: bool,
+    executable: bool,
     mut seq: u64,
 ) -> bool needs { std.sys.Fs, Platform } fails { std.sys.IoError } {
     let dest = cas_blob_path(cache_dir.clone(), hash_hex.clone())
@@ -136,8 +137,9 @@ pub fn cas_ingest_from_fd(
         copy_fd_to_new_file(src_fd, stage)?
     }
 
-    // Mark CAS blob read-only (0444) so it is immutable across all worktrees.
-    let _ = try { Platform.set_mode(stage, 0o444u32)?; true } catch {
+    // Mark CAS blob read-only (0555 if executable so apphosts/binaries remain runnable in hardlink/symlink modes, else 0444).
+    let blob_mode: u32 = if executable { 0o555u32 } else { 0o444u32 }
+    let _ = try { Platform.set_mode(stage, blob_mode)?; true } catch {
         std.sys.IoError { .. } => false,
     }
 

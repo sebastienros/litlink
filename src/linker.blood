@@ -155,6 +155,8 @@ pub fn dedup_single_file(
         std.sys.IoError { .. } => false,
     }
 
+    let is_exec = (snap1.mode.to_u32() & 0o111u32) != 0
+
     if !blob_exists {
         if dry_run {
             return .CachedInPlace { hash: hash_hex, bytes: snap1.size }
@@ -165,6 +167,7 @@ pub fn dedup_single_file(
             fd,
             hash_hex.clone(),
             prefer_clone,
+            is_exec,
             mut seq,
         )
         let cloned_into_cas = match ingest_res {
@@ -243,12 +246,22 @@ pub fn dedup_single_file(
                 }
             }
             .Hardlink => {
+                if is_exec {
+                    let _ = try { Platform.set_mode(blob_path.clone(), 0o555u32)?; true } catch {
+                        std.sys.IoError { .. } => false,
+                    }
+                }
                 std.sys.Fs.link_os(
                     std.path.OsPath.from_str(blob_path.clone()),
                     std.path.OsPath.from_str(sibling_tmp.clone()),
                 )?
             }
             .Symlink => {
+                if is_exec {
+                    let _ = try { Platform.set_mode(blob_path.clone(), 0o555u32)?; true } catch {
+                        std.sys.IoError { .. } => false,
+                    }
+                }
                 std.sys.Fs.symlink(blob_path.clone(), sibling_tmp.clone())?
             }
         }

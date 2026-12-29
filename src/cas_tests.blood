@@ -50,7 +50,7 @@ test "cas verify detects clean and corrupted blobs, and gc reclaims orphans" {
         let fd1 = std.sys.Fs.open("/wt1/bin/a.dll", .ReadNonBlockNoFollow)?
         defer std.sys.Fs.close_quiet(move fd1)
         let seq: u64 = 0
-        let _ = cas_ingest_from_fd("/cache", fd1, h1.clone(), false, mut seq)?
+        let _ = cas_ingest_from_fd("/cache", fd1, h1.clone(), false, false, mut seq)?
 
         // Add an unreferenced orphan blob
         let data2 = std.bytes.of_str("orphan-assembly-v0-payload-bytes")
@@ -58,7 +58,7 @@ test "cas verify detects clean and corrupted blobs, and gc reclaims orphans" {
         let h2 = hex_encode(std.hash.blake3(data2))
         let fd2 = std.sys.Fs.open("/wt1/bin/orphan.dll", .ReadNonBlockNoFollow)?
         defer std.sys.Fs.close_quiet(move fd2)
-        let _ = cas_ingest_from_fd("/cache", fd2, h2.clone(), false, mut seq)?
+        let _ = cas_ingest_from_fd("/cache", fd2, h2.clone(), false, false, mut seq)?
         std.sys.Fs.remove("/wt1/bin/orphan.dll")?
 
         cas_register_worktree("/cache", "wt1", "/wt1")?
