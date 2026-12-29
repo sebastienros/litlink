@@ -628,6 +628,9 @@ main.doc { min-width: 0; padding: 48px 56px 72px; }
 /* Harmonize Mermaid, Graphviz DOT & YAML chart SVG colors with the Blood theme */
 .diagram svg rect[fill="#f6f8fa"],
 .diagram svg rect[fill="none"] { fill: var(--surface-2); stroke: var(--accent); }
+.diagram svg rect[fill="#ffffff"],
+.diagram svg rect[fill="#fff"],
+.diagram svg rect[fill="white"] { fill: var(--surface); fill-opacity: 0.96; stroke: var(--line-strong); stroke-width: 1px; }
 .diagram svg path[stroke="#0969da"] { stroke: var(--accent); }
 .diagram svg path[stroke="#57606a"],
 .diagram svg line[stroke="currentColor"] { stroke: var(--muted); }
