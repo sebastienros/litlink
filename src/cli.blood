@@ -1,6 +1,6 @@
 namespace litlink
 
-pub const LITLINK_VERSION: str = "0.2.0"
+pub const LITLINK_VERSION: str = "0.2.1"
 
 /// Prints top-level CLI usage information.
 pub fn print_help() needs { std.sys.Stdio } fails { std.sys.IoError } {
