@@ -13,7 +13,7 @@
       "name": "litlink",
       "source": "./",
       "description": "Deduplicate Git worktree build outputs (dotnet build, APFS CoW clones, FSEvents watcher) with the litlink CLI — teaches agents how to acquire, configure, run, and verify litlink caches.",
-      "version": "0.1.0",
+      "version": "0.1.1",
       "author": {
         "name": "Sebastien Ros",
         "url": "https://github.com/sebastienros"
