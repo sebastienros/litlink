@@ -60,7 +60,8 @@ for wt in "$TMP_ROOT/repo" "$TMP_ROOT/wt-a" "$TMP_ROOT/wt-b"; do
   python3 -c "open('$wt/bin/Debug/tiny.json', 'wb').write(b'{}' * 200)"
 done
 
-SYNC_OUT="$("$LITLINK" sync --all-worktrees --json)"
+# Verify implicit --all-worktrees: bare `litlink sync` inside a Git repo syncs ALL 3 worktrees!
+SYNC_OUT="$("$LITLINK" sync --json)"
 echo "sync json: $SYNC_OUT"
 python3 -c "
 import json, sys
@@ -399,10 +400,13 @@ mkdir -p "$TMP_ROOT/nested-repo/bin" "$TMP_ROOT/nested-repo/.claude/worktrees/ch
 python3 -c "open('$TMP_ROOT/nested-repo/bin/Shared.dll', 'wb').write(b'N' * 131072)"
 python3 -c "open('$TMP_ROOT/nested-repo/.claude/worktrees/child-a/bin/Shared.dll', 'wb').write(b'N' * 131072)"
 
+# Verify bare `litlink sync` with --current only syncs 1 worktree while bare `litlink sync` syncs both
 "$LITLINK" init --min-size 16KB
-NESTED_SYNC_ERR="$("$LITLINK" sync --all-worktrees 2>&1 >/dev/null)"
+CUR_SYNC="$("$LITLINK" sync --current --json)"
+python3 -c "import json; d=json.loads('''$CUR_SYNC'''); assert d['cached_new']==1 and d['deduplicated']==0, d"
+NESTED_SYNC_ERR="$("$LITLINK" sync 2>&1 >/dev/null)"
 echo "$NESTED_SYNC_ERR"
-echo "$NESTED_SYNC_ERR" | grep -q "✓ \[1/2\]" || fail "6: missing per-worktree progress line in sync --all-worktrees"
+echo "$NESTED_SYNC_ERR" | grep -q "✓ \[1/2\]" || fail "6: missing per-worktree progress line in implicit all-worktrees sync"
 
 # Verify parent state index (binary LLIDX2 format) has ZERO entries under .claude/worktrees/
 python3 -c "

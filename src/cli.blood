@@ -28,7 +28,8 @@ pub fn print_help() needs { std.sys.Stdio } fails { std.sys.IoError } {
           --mode <mode>          Linking mode: auto (default: APFS clone), clone, hardlink, symlink
           --min-size <size>      Minimum file size to deduplicate (default: 32KB, e.g. 16KB, 64KB, 0)
           --all-files            Also include git-tracked files (default skips tracked source code)
-          --all-worktrees        Operate on all linked Git worktrees of the current repository
+          --all-worktrees        Operate on all linked Git worktrees (default for `sync`/`watch` with no path)
+          --current              Limit `sync` or `watch` to only the current worktree (same as passing `.`)
           --jobs, -j <N>         Worker thread count for `sync` (default: auto, up to 12)
           --skip-singletons      In `sync`, skip hashing unique-size files not present in cache
           --settle-ms <ms>       Quiet window before replacing a modified file (default: 300)
@@ -266,7 +267,8 @@ priv fn cmd_sync(args: [str]) -> u8 needs {
     let mode_opt: Option<LinkMode> = .None
     let min_size_opt: Option<u64> = .None
     let skip_tracked_opt: Option<bool> = .None
-    let all_worktrees = false
+    let explicit_all = false
+    let current_only = false
     let dry_run = false
     let json_out = false
     let quiet = false
@@ -305,7 +307,10 @@ priv fn cmd_sync(args: [str]) -> u8 needs {
             skip_tracked_opt = .Some(false)
             i += 1
         } else if a == "--all-worktrees" {
-            all_worktrees = true
+            explicit_all = true
+            i += 1
+        } else if a == "--current" || a == "--this-worktree" {
+            current_only = true
             i += 1
         } else if a == "--dry-run" {
             dry_run = true
@@ -325,6 +330,7 @@ priv fn cmd_sync(args: [str]) -> u8 needs {
         }
     }
 
+    let all_worktrees = explicit_all || (!current_only && paths.is_empty())
     if paths.is_empty() {
         paths.push(current_working_dir())
     }
@@ -537,7 +543,8 @@ priv fn cmd_watch(args: [str]) -> u8 needs {
     let min_size_opt: Option<u64> = .None
     let skip_tracked_opt: Option<bool> = .None
     let settle_opt: Option<u64> = .None
-    let all_worktrees = false
+    let explicit_all = false
+    let current_only = false
     let initial_sync = true
     let as_daemon = false
     let daemon_child = false
@@ -576,7 +583,11 @@ priv fn cmd_watch(args: [str]) -> u8 needs {
             forward_args.push(a.clone())
             i += 1
         } else if a == "--all-worktrees" {
-            all_worktrees = true
+            explicit_all = true
+            forward_args.push(a.clone())
+            i += 1
+        } else if a == "--current" || a == "--this-worktree" {
+            current_only = true
             forward_args.push(a.clone())
             i += 1
         } else if a == "--no-initial-sync" {
@@ -614,6 +625,10 @@ priv fn cmd_watch(args: [str]) -> u8 needs {
         }
     }
 
+    let all_worktrees = explicit_all || (!current_only && paths.is_empty())
+    if all_worktrees && !explicit_all {
+        forward_args.push("--all-worktrees")
+    }
     if paths.is_empty() {
         let cwd = current_working_dir()
         paths.push(cwd.clone())

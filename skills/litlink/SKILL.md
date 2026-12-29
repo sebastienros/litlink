@@ -73,12 +73,12 @@ litlink init --cache /path/to/custom-cache
 Start a background watcher daemon across all worktrees of the repo:
 
 ```sh
-litlink watch --all-worktrees --daemon
+litlink watch --daemon
 litlink watch --status
 ```
 
 - Uses native OS watching (`FSEvents` on macOS, `inotify` on Linux, `ReadDirectoryChangesExW` on Windows).
-- Automatically watches `<common_dir>/worktrees/` to attach newly added `git worktree add` directories and automatically runs `gc` when a worktree is removed.
+- When run with no explicit path, watches **all linked worktrees** by default (`--all-worktrees` is implicit; pass `--current` or `.` to watch only one worktree), automatically attaches newly added `git worktree add` directories, and runs `gc` when a worktree is removed.
 - Plain `dotnet build` (or any other build tool) runs normally with zero wrapper overhead; settled outputs (`>= 32 KiB`, untracked) are deduplicated moments after creation.
 - Stop cleanly anytime with:
   ```sh
@@ -98,14 +98,14 @@ litlink run -- dotnet build
 ### 4. On-Demand Sync (After Creating Worktrees or Existing Builds)
 
 ```sh
-# Preview potential savings without modifying anything
-litlink sync --all-worktrees --dry-run
+# Preview potential savings without modifying anything (all worktrees by default when no path is given)
+litlink sync --dry-run
 
-# Deduplicate all linked worktrees in parallel (auto-sized worker pool; add -j N to cap threads)
-litlink sync --all-worktrees
+# Deduplicate all linked worktrees in parallel (pass --current or . for only the current worktree)
+litlink sync
 
 # Skip hashing unique-size / unique-prefix files absent from cache (faster when all worktrees are built)
-litlink sync --all-worktrees --skip-singletons
+litlink sync --skip-singletons
 ```
 
 ---

@@ -28,12 +28,14 @@ litlink cache info [--cache <dir>] [--json]
 
 ## `litlink sync`
 
-Scans one or more worktrees in parallel across worker threads (including hidden and gitignored directories like `bin/` and `obj/`, while pruning `.git/`, `<cache_dir>`, and nested worktrees like `.claude/worktrees/*`) and deduplicates eligible files.
+Scans worktrees in parallel across worker threads (including hidden and gitignored directories like `bin/` and `obj/`, while pruning `.git/`, `<cache_dir>`, and nested worktrees like `.claude/worktrees/*`) and deduplicates eligible files. When run inside a Git repository with no explicit paths, it syncs **all linked Git worktrees** by default.
 
 ```sh
-litlink sync [path...] [--cache <dir>] [--mode <mode>] [--min-size <size>] [--all-files] [--all-worktrees] [--jobs <N>] [--skip-singletons] [--dry-run] [--json] [--quiet]
+litlink sync [path...] [--cache <dir>] [--mode <mode>] [--min-size <size>] [--all-files] [--all-worktrees] [--current] [--jobs <N>] [--skip-singletons] [--dry-run] [--json] [--quiet]
 ```
 
+- `--all-worktrees`: Sync all linked Git worktrees (implicit when no explicit `[path...]` is given).
+- `--current`: Sync only the current worktree (equivalent to `litlink sync .`).
 - `--jobs, -j <N>`: Number of parallel worker threads (default: auto, up to 12).
 - `--skip-singletons`: Skip hashing unique-size (and large unique head+tail prefix) files absent from cache.
 - Shows a live TTY progress spinner (`stderr`, suppressed with `--quiet` or `--json`) and per-worktree completion lines when syncing multiple worktrees.
@@ -68,7 +70,8 @@ litlink watch --stop
 ```
 
 Options:
-- `--all-worktrees`: Watches all existing linked worktrees plus `<common_dir>/worktrees/` to auto-attach newly created worktrees and automatically run `gc` whenever a worktree is removed.
+- `--all-worktrees`: Watches all existing linked worktrees plus `<common_dir>/worktrees/` to auto-attach newly created worktrees and automatically run `gc` whenever a worktree is removed (implicit when no explicit `[path...]` is given).
+- `--current`: Watch only the current worktree (equivalent to `litlink watch .`).
 - `--no-initial-sync`: Skip the initial deduplication pass at startup.
 - `--settle-ms <duration>`: Quiet delay before hashing/swapping a modified file (default `300ms`).
 - `--daemon`: Detach into a background process with exclusive `<cache>/daemon.lock`, PID file `<cache>/daemon.pid`, and log `<cache>/daemon.log`.
