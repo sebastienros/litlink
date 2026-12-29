@@ -319,4 +319,43 @@ echo "$GC_OUT" | grep -q "1 removed" || fail "gc did not remove orphan blob"
 pass "TEST 4: Custom caches, symlink mode, hardlink mode, and GC all passed"
 
 echo ""
+echo "=== TEST 5: litlink unsync (symlink, hardlink, and APFS clone --materialize) ==="
+# 5a: Unsync symlink worktrees -> regular files + --gc reclaims blob
+"$LITLINK" unsync "$TMP_ROOT/alt-wt1" "$TMP_ROOT/alt-wt2" --cache "$SYM_CACHE" --gc
+[[ ! -L "$TMP_ROOT/alt-wt1/bin/Data.bin" && -f "$TMP_ROOT/alt-wt1/bin/Data.bin" ]] || fail "5a: alt-wt1 still symlink after unsync"
+[[ ! -L "$TMP_ROOT/alt-wt2/bin/Data.bin" && -f "$TMP_ROOT/alt-wt2/bin/Data.bin" ]] || fail "5a: alt-wt2 still symlink after unsync"
+python3 -c "assert open('$TMP_ROOT/alt-wt1/bin/Data.bin', 'rb').read() == b'S' * 40000"
+"$LITLINK" stats --cache "$SYM_CACHE" --json | python3 -c "import sys,json; d=json.load(sys.stdin); assert d['blobs']==0 and d['worktrees']==0, d"
+
+# 5b: Unsync hardlink worktree -> independent writable inode (nlink == 1)
+mkdir -p "$TMP_ROOT/hl-u1/bin"
+python3 -c "open('$TMP_ROOT/hl-u1/bin/Mod.dll', 'wb').write(b'M' * 40000)"
+HLU_CACHE="$TMP_ROOT/hlu-cache"
+"$LITLINK" cache create "$HLU_CACHE" --mode hardlink --min-size 16KB
+"$LITLINK" sync "$TMP_ROOT/hl-u1" --cache "$HLU_CACHE" --mode hardlink --quiet
+INODE_BEFORE="$(python3 -c "import os; s=os.lstat('$TMP_ROOT/hl-u1/bin/Mod.dll'); assert s.st_nlink>=2; print(s.st_ino)")"
+"$LITLINK" unsync "$TMP_ROOT/hl-u1" --cache "$HLU_CACHE" --gc --quiet
+python3 -c "
+import os
+s = os.lstat('$TMP_ROOT/hl-u1/bin/Mod.dll')
+assert s.st_ino != $INODE_BEFORE and s.st_nlink == 1, s
+assert (s.st_mode & 0o200) != 0, oct(s.st_mode)
+assert open('$TMP_ROOT/hl-u1/bin/Mod.dll', 'rb').read() == b'M' * 40000
+"
+
+# 5c: Unsync APFS clone with --materialize breaks physical extent sharing (F_LOG2PHYS)
+mkdir -p "$TMP_ROOT/cow-u1/bin" "$TMP_ROOT/cow-u2/bin"
+python3 -c "open('$TMP_ROOT/cow-u1/bin/Big.dll', 'wb').write(b'C' * 65536)"
+python3 -c "open('$TMP_ROOT/cow-u2/bin/Big.dll', 'wb').write(b'C' * 65536)"
+COW_CACHE="$TMP_ROOT/cow-u-cache"
+"$LITLINK" cache create "$COW_CACHE" --mode clone --min-size 16KB
+"$LITLINK" sync "$TMP_ROOT/cow-u1" "$TMP_ROOT/cow-u2" --cache "$COW_CACHE" --quiet
+"$LITLINK" verify --cache "$COW_CACHE" | grep -q "2/2 verified sharing" || fail "5c: expected 2/2 APFS clones before unsync"
+"$LITLINK" unsync "$TMP_ROOT/cow-u2" --cache "$COW_CACHE" --materialize --quiet
+# Re-verify cow-u1 is still sharing 1/1 while cow-u2 is unregistered and holds intact bytes
+"$LITLINK" verify --cache "$COW_CACHE" | grep -q "1/1 verified sharing" || fail "5c: expected 1/1 remaining after unsync"
+python3 -c "assert open('$TMP_ROOT/cow-u2/bin/Big.dll', 'rb').read() == b'C' * 65536"
+pass "TEST 5: litlink unsync materialized symlinks, hardlinks, and APFS clones cleanly"
+
+echo ""
 echo "🎉 ALL END-TO-END TESTS PASSED!"

@@ -119,6 +119,10 @@ litlink verify
 # Reclaim blobs no longer referenced by any live worktree (e.g., after `git worktree remove`)
 litlink gc
 litlink gc --max-age 7d --dry-run
+
+# Detach a worktree (or all worktrees) and materialize symlinks/hardlinks back to standalone files
+litlink unsync
+litlink unsync --all-worktrees --gc        # add --materialize to also re-copy CoW clones
 ```
 
 ---

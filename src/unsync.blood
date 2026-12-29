@@ -1,0 +1,261 @@
+namespace litlink
+
+/// Aggregated metrics from `litlink unsync`.
+@derive(Eq)
+pub struct UnsyncStats {
+    pub worktrees_unsynced: u64 = 0
+    pub entries_checked: u64 = 0
+    pub materialized: u64 = 0
+    pub bytes_materialized: u64 = 0
+    pub already_independent: u64 = 0
+    pub missing: u64 = 0
+    pub retries: u64 = 0
+    pub errors: u64 = 0
+}
+
+pub fn UnsyncStats.add(mut a: UnsyncStats, b: UnsyncStats) {
+    a.worktrees_unsynced += b.worktrees_unsynced
+    a.entries_checked += b.entries_checked
+    a.materialized += b.materialized
+    a.bytes_materialized += b.bytes_materialized
+    a.already_independent += b.already_independent
+    a.missing += b.missing
+    a.retries += b.retries
+    a.errors += b.errors
+}
+
+@derive(Copy, Eq)
+priv enum MaterializeResult {
+    Materialized { bytes: u64 }
+    AlreadyIndependent
+    Missing
+    RetryBusy
+    Failed
+}
+
+/// Atomically replaces a symlink, hardlink, or (when `force_copy` is true) CoW clone at `abs_path`
+/// with a standalone writable regular copy, preserving permissions and `mtime`.
+priv fn materialize_entry(
+    abs_path: str,
+    cache_dir: str,
+    entry: IndexEntry,
+    force_copy: bool,
+    mut seq: u64,
+    dry_run: bool,
+) -> MaterializeResult needs { std.sys.Fs, Platform } {
+    let st_res: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.lstat(abs_path)
+    let st1 = match st_res {
+        .Ok(s) => s,
+        .Err(e) => {
+            if e.kind is .NotFound { return .Missing }
+            if is_transient_busy_error(e) { return .RetryBusy }
+            return .Failed
+        }
+    }
+
+    let bpath = cas_blob_path(cache_dir, entry.hash)
+    let blobs_root = std.path.join(cache_dir, "blobs")
+
+    let is_cache_symlink = false
+    let is_hardlink_to_blob = false
+    let src_path = abs_path.clone()
+    let target_mode: u32 = 0o644u32
+    let target_mtime_ns: i64 = st1.modified.ns
+    let expected_bytes: u64 = st1.len
+
+    if st1.kind is .Symlink {
+        let link_target_opt: Option<str> = try { .Some(std.sys.Fs.read_link(abs_path)?) } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        let .Some(link_target) = link_target_opt else {
+            return .AlreadyIndependent
+        }
+        if !is_path_within(link_target, blobs_root) {
+            // Unrelated user symlink — never modify it!
+            return .AlreadyIndependent
+        }
+        is_cache_symlink = true
+        src_path = link_target
+        let bst_res: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.lstat(src_path)
+        let bst = match bst_res {
+            .Ok(s) => s,
+            .Err(e) => {
+                if e.kind is .NotFound { return .Missing }
+                if is_transient_busy_error(e) { return .RetryBusy }
+                return .Failed
+            }
+        }
+        expected_bytes = bst.len
+        let is_exec = (bst.mode.to_u32() & 0o111u32) != 0
+        target_mode = if is_exec { 0o755u32 } else { 0o644u32 }
+        target_mtime_ns = if entry.mtime_ns != 0 { entry.mtime_ns } else { bst.modified.ns }
+    } else if st1.kind is .File {
+        let bst_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.lstat(bpath)?) } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        if bst_opt is .Some(bst) && bst.dev == st1.dev && bst.inode == st1.inode && st1.inode != 0 {
+            is_hardlink_to_blob = true
+        }
+        if !is_hardlink_to_blob && !force_copy {
+            // Regular CoW clone (or already standalone file) — independent without copying bytes!
+            return .AlreadyIndependent
+        }
+        let raw_perm = (st1.mode.to_u32()) & 0o7777u32
+        target_mode = if raw_perm == 0 {
+            0o644u32
+        } else if is_hardlink_to_blob {
+            // Restore owner write bit on formerly 0444/0555 hardlink
+            raw_perm | 0o200u32
+        } else {
+            raw_perm
+        }
+        target_mtime_ns = st1.modified.ns
+        expected_bytes = st1.len
+    } else {
+        return .AlreadyIndependent
+    }
+
+    if dry_run {
+        return .Materialized { bytes: expected_bytes }
+    }
+
+    // Open source read-only without following symlinks
+    let fd_res: Result<std.os.Fd, std.sys.IoError> = try std.sys.Fs.open(src_path, .ReadNonBlockNoFollow)
+    let src_fd = match fd_res {
+        .Ok(f) => f,
+        .Err(e) => {
+            if e.kind is .NotFound { return .Missing }
+            if is_transient_busy_error(e) { return .RetryBusy }
+            return .Failed
+        }
+    }
+    defer std.sys.Fs.close_quiet(move src_fd)
+
+    let parent_dir = std.path.parent(abs_path) catch { NotFound => return .Failed }
+    seq += 1
+    let pid = Platform.current_pid()
+    let sibling_tmp = std.path.join(parent_dir, ".litlink.tmp.$pid.$seq")
+    let _ = remove_quiet(sibling_tmp)
+    defer {
+        let _ = remove_quiet(sibling_tmp)
+    }
+
+    let snap1 = StatSnap.from_stat(st1)
+
+    // Write full independent byte copy to sibling temp file (never clonefile!)
+    let copy_res: Result<(), std.sys.IoError> = try copy_fd_to_new_file(src_fd, sibling_tmp)
+    match copy_res {
+        .Ok(_) => (),
+        .Err(e) => {
+            if is_transient_busy_error(e) { return .RetryBusy }
+            return .Failed
+        }
+    }
+
+    let _ = try { Platform.set_mode(sibling_tmp, target_mode)?; true } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if target_mtime_ns != 0 {
+        let mtime_ts = std.time.Timestamp { ns: target_mtime_ns }
+        let _ = try { std.sys.Fs.set_times_nofollow(sibling_tmp, .Omit, .At { value: mtime_ts })?; true } catch {
+            std.sys.IoError { .. } => false,
+        }
+    }
+
+    // TOCTOU check right before atomic rename (for regular files; symlinks check kind+inode)
+    let st2_res: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.lstat(abs_path)
+    let st2 = match st2_res {
+        .Ok(s) => s,
+        .Err(e) => {
+            if e.kind is .NotFound { return .Missing }
+            return .RetryBusy
+        }
+    }
+    if !is_cache_symlink && !snap1.matches_stat(st2) {
+        return .RetryBusy
+    }
+    if is_cache_symlink && !(st2.kind is .Symlink) {
+        return .AlreadyIndependent
+    }
+
+    let swap_res: Result<(), std.sys.IoError> = try std.sys.Fs.rename(sibling_tmp, abs_path)
+    match swap_res {
+        .Ok(_) => .Materialized { bytes: expected_bytes },
+        .Err(e) => {
+            if is_transient_busy_error(e) { return .RetryBusy }
+            .Failed
+        }
+    }
+}
+
+/// De-syncs one worktree from `cache_dir`:
+/// - Materializes all symlinks and hardlinks (and CoW clones when `materialize` is true) back into
+///   standalone regular files atomically.
+/// - Removes `<cache>/state/<worktree_id>.idx` and unregisters the worktree from `worktrees.toml`.
+pub fn unsync_worktree(
+    repo: RepoContext,
+    cfg: Config,
+    materialize: bool,
+    dry_run: bool,
+) -> UnsyncStats needs { std.sys.Fs, std.sys.Clock, Platform } fails { std.sys.IoError } {
+    let stats = UnsyncStats {}
+    let idx_path = cas_state_index_path(cfg.cache_dir, repo.worktree_id)
+    let idx = StateIndex.load(idx_path)
+    let seq: u64 = 0
+
+    let keys = idx.entries.keys_view()
+    for i in 0..keys.len() {
+        let rel = keys[i]
+        let .Some(entry) = idx.entries.get_view(rel) else { continue }
+        stats.entries_checked += 1
+        let abs_path = std.path.join(repo.worktree_root, rel)
+
+        let attempt: u64 = 0
+        loop {
+            let res = materialize_entry(
+                abs_path,
+                cfg.cache_dir,
+                entry,
+                materialize,
+                mut seq,
+                dry_run,
+            )
+            match res {
+                .Materialized { bytes } => {
+                    stats.materialized += 1
+                    stats.bytes_materialized += bytes
+                    break
+                }
+                .AlreadyIndependent => {
+                    stats.already_independent += 1
+                    break
+                }
+                .Missing => {
+                    stats.missing += 1
+                    break
+                }
+                .RetryBusy => {
+                    if attempt >= cfg.max_retries {
+                        stats.errors += 1
+                        break
+                    }
+                    stats.retries += 1
+                    let delay = retry_backoff_ms(attempt)
+                    std.sys.Clock.sleep(std.time.millis(delay.to_i64()))
+                    attempt += 1
+                }
+                .Failed => {
+                    stats.errors += 1
+                    break
+                }
+            }
+        }
+    }
+
+    if !dry_run && stats.errors == 0 {
+        let _ = remove_quiet(idx_path)
+        let _ = cas_unregister_worktree(cfg.cache_dir, repo.worktree_id)?
+    }
+    stats.worktrees_unsynced = 1
+    stats
+}

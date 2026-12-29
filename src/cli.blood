@@ -15,6 +15,7 @@ pub fn print_help() needs { std.sys.Stdio } fails { std.sys.IoError } {
           init       Initialize a local repo cache (default: <common-dir>/litlink, immune to git clean -fdx)
           cache      Create or inspect custom file caches (`cache create <dir>`, `cache info`)
           sync       Scan and deduplicate worktree build files on demand
+          unsync     Detach worktree(s) and materialize symlinks/hardlinks back to regular files
           watch      Real-time FSEvents/inotify watcher (foreground or `--daemon`)
           run        Wrap a command (e.g. `litlink run -- dotnet build`) with live interception
           stats      Show cache inventory, logical vs physical footprint, and bytes saved
@@ -38,6 +39,7 @@ pub fn print_help() needs { std.sys.Stdio } fails { std.sys.IoError } {
           litlink init
           litlink init --cache /path/to/shared-cache --mode clone --min-size 32KB
           litlink sync --all-worktrees
+          litlink unsync --all-worktrees --gc
           litlink run -- dotnet build
           litlink watch --all-worktrees --daemon
           litlink watch --status | --stop
@@ -340,6 +342,136 @@ priv fn cmd_sync(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clo
         std.sys.Stdio.write_out("  skipped:        ${total.skipped_small} small, ${total.skipped_tracked} tracked, ${total.skipped_excluded} excluded\n")?
         if total.retries > 0 || total.deferred_busy > 0 || total.toctou_aborts > 0 || total.errors > 0 {
             std.sys.Stdio.write_out("  contention:     retries=${total.retries}, deferred_busy=${total.deferred_busy}, toctou_aborts=${total.toctou_aborts}, errors=${total.errors}\n")?
+        }
+    }
+    if total.errors > 0 { 1 } else { 0 }
+}
+
+/// Formats `UnsyncStats` as JSON.
+priv fn unsync_to_json(cache_dir: str, s: UnsyncStats) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"cache_dir\":")
+    toml.write_json_str(mut out, cache_dir)
+    out.push_str(",\"worktrees_unsynced\":")
+    out.push_u64(s.worktrees_unsynced)
+    out.push_str(",\"entries_checked\":")
+    out.push_u64(s.entries_checked)
+    out.push_str(",\"materialized\":")
+    out.push_u64(s.materialized)
+    out.push_str(",\"bytes_materialized\":")
+    out.push_u64(s.bytes_materialized)
+    out.push_str(",\"already_independent\":")
+    out.push_u64(s.already_independent)
+    out.push_str(",\"missing\":")
+    out.push_u64(s.missing)
+    out.push_str(",\"retries\":")
+    out.push_u64(s.retries)
+    out.push_str(",\"errors\":")
+    out.push_u64(s.errors)
+    out.push_str("}\n")
+    out.to_str() ?? "{}\n"
+}
+
+/// Handles `litlink unsync [path...] [--all-worktrees] [--materialize] [--gc] [--dry-run] [--json]`
+priv fn cmd_unsync(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, Platform } fails { ConfigError, std.sys.IoError } {
+    let cli_cache: Option<str> = .None
+    let all_worktrees = false
+    let materialize = false
+    let run_gc = false
+    let dry_run = false
+    let json_out = false
+    let quiet = false
+    let paths: Vec<str> = []
+
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--cache" && i + 1 < args.len() {
+            cli_cache = .Some(args[i + 1].clone())
+            i += 2
+        } else if a == "--all-worktrees" {
+            all_worktrees = true
+            i += 1
+        } else if a == "--materialize" {
+            materialize = true
+            i += 1
+        } else if a == "--gc" {
+            run_gc = true
+            i += 1
+        } else if a == "--dry-run" {
+            dry_run = true
+            i += 1
+        } else if a == "--json" {
+            json_out = true
+            i += 1
+        } else if a == "--quiet" || a == "-q" {
+            quiet = true
+            i += 1
+        } else if !a.starts_with("-") {
+            paths.push(canonicalize_or_norm(a.clone()))
+            i += 1
+        } else {
+            std.sys.Stdio.eprintln("litlink unsync: unknown option '$a'")
+            return 2
+        }
+    }
+
+    if paths.is_empty() {
+        paths.push(current_working_dir())
+    }
+    let (env_cache, home) = read_env_paths()
+    let primary_repo = discover_repo(paths[0])
+    let base_cfg = resolve_effective_config(primary_repo.clone(), cli_cache, env_cache, home)?
+
+    let targets: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for p in paths {
+        let rc = discover_repo(p)
+        if all_worktrees && rc.is_git {
+            for wt in list_all_worktrees(rc) {
+                if seen.insert(wt.clone()) { targets.push(wt.clone()) }
+            }
+        } else if seen.insert(rc.worktree_root.clone()) {
+            targets.push(rc.worktree_root)
+        }
+    }
+
+    // Warn if an active watch daemon is running on this cache
+    if !quiet && !dry_run && !json_out {
+        if read_daemon_pid(base_cfg.cache_dir) is .Some(dpid) {
+            if Platform.process_alive(dpid) {
+                std.sys.Stdio.eprintln("litlink: note — watch daemon (pid $dpid) is running and may re-sync future writes; run 'litlink watch --stop' to disable")
+            }
+        }
+    }
+
+    let total = UnsyncStats {}
+    for t in targets {
+        let rc = discover_repo(t)
+        let s = unsync_worktree(rc, base_cfg, materialize, dry_run)?
+        total.add(s)
+    }
+
+    let gc_rep: Option<GcReport> = if run_gc && !dry_run {
+        .Some(cas_gc(base_cfg.cache_dir, 0, false)?)
+    } else {
+        .None
+    }
+
+    if json_out {
+        std.sys.Stdio.write_out(unsync_to_json(base_cfg.cache_dir, total))?
+    } else if !quiet {
+        let tag = if dry_run { " (dry-run)" } else { "" }
+        std.sys.Stdio.write_out("litlink unsync$tag complete across ${total.worktrees_unsynced} worktree(s):\n")?
+        std.sys.Stdio.write_out("  cache:        ${base_cfg.cache_dir}\n")?
+        std.sys.Stdio.write_out("  checked:      ${total.entries_checked} tracked files\n")?
+        std.sys.Stdio.write_out("  materialized: ${total.materialized} files (${format_bytes(total.bytes_materialized)})\n")?
+        std.sys.Stdio.write_out("  independent:  ${total.already_independent} files (already standalone/CoW)\n")?
+        if total.missing > 0 || total.retries > 0 || total.errors > 0 {
+            std.sys.Stdio.write_out("  other:        missing=${total.missing}, retries=${total.retries}, errors=${total.errors}\n")?
+        }
+        if gc_rep is .Some(g) {
+            std.sys.Stdio.write_out("  gc:           ${g.removed_blobs} blobs removed, ${format_bytes(g.bytes_reclaimed)} reclaimed\n")?
         }
     }
     if total.errors > 0 { 1 } else { 0 }
@@ -724,6 +856,7 @@ pub fn dispatch_cli(args: [str]) -> u8 needs {
         "init" => cmd_init(rest)?,
         "cache" => cmd_cache(rest)?,
         "sync" | "dedup" => cmd_sync(rest)?,
+        "unsync" | "unlink" => cmd_unsync(rest)?,
         "watch" => cmd_watch(rest)?,
         "run" => cmd_run(rest)?,
         "stats" | "status" => cmd_stats(rest)?,

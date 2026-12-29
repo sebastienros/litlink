@@ -45,6 +45,9 @@ litlink verify
 
 # 4. Garbage-collect orphaned blobs after removing old worktrees
 litlink gc
+
+# 5. Detach worktree(s) and materialize links back into standalone files
+litlink unsync --all-worktrees --gc
 ```
 
 ## Why `litlink`?

@@ -80,7 +80,7 @@ pub fn cas_hash_fd(fd: std.os.Fd) -> (str, u64) needs { std.sys.Fs } fails { std
 }
 
 /// Copies all bytes from `src_fd` into a new file at `dst_path` using fixed 128 KiB chunks.
-priv fn copy_fd_to_new_file(src_fd: std.os.Fd, dst_path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+pub fn copy_fd_to_new_file(src_fd: std.os.Fd, dst_path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     let dst_fd = std.sys.Fs.open(dst_path.clone(), .CreateNew)?
     defer std.sys.Fs.close_quiet(move dst_fd)
 
@@ -205,6 +205,29 @@ pub fn cas_register_worktree(cache_dir: str, id: str, root: str) needs { std.sys
     out.push_byte('\n')
     let reg_path = std.path.join(cache_dir, "worktrees.toml")
     std.sys.Fs.write_atomic(reg_path, out.view_of())?
+}
+
+/// Removes a worktree `id` from `<cache>/worktrees.toml`. Returns `true` if removed.
+pub fn cas_unregister_worktree(cache_dir: str, id: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let existing = cas_list_worktrees(cache_dir)
+    let removed = false
+    let out = std.bytes.Bytes.new()
+    out.push_str("# litlink registered worktrees (id<TAB>root)\n")
+    for wt in existing {
+        if wt.id == id {
+            removed = true
+        } else {
+            out.push_str(wt.id)
+            out.push_byte('\t')
+            out.push_str(wt.root)
+            out.push_byte('\n')
+        }
+    }
+    if removed {
+        let reg_path = std.path.join(cache_dir, "worktrees.toml")
+        std.sys.Fs.write_atomic(reg_path, out.view_of())?
+    }
+    removed
 }
 
 /// Summary of all blobs physically stored inside `<cache>/blobs/`.

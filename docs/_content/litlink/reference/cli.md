@@ -36,6 +36,19 @@ litlink sync [path...] [--cache <dir>] [--mode <mode>] [--min-size <size>] [--al
 
 Alias: `litlink dedup`.
 
+## `litlink unsync`
+
+Detaches one or more worktrees from the cache: materializes any symlinks and hardlinks (and optionally APFS/reflink CoW clones when `--materialize` is passed) back into standalone writable regular files via atomic sibling replacement, removes `<cache>/state/<worktree-id>.idx`, and unregisters the worktree from `worktrees.toml`.
+
+```sh
+litlink unsync [path...] [--cache <dir>] [--all-worktrees] [--materialize] [--gc] [--dry-run] [--json] [--quiet]
+```
+
+- `--all-worktrees`: Unsync all linked Git worktrees of the current repository.
+- `--materialize`: Force full byte copies for APFS/reflink CoW clones too (by default CoW clones are detached in place without copying bytes since they are already independent files).
+- `--gc`: Immediately run garbage collection after unsyncing to reclaim now-unreferenced blobs.
+- Alias: `litlink unlink`.
+
 ## `litlink watch`
 
 Runs the native OS recursive filesystem watcher (`FSEvents` on macOS, `inotify` on Linux, `ReadDirectoryChangesExW` on Windows).

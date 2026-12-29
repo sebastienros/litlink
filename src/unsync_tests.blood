@@ -1,0 +1,110 @@
+namespace litlink
+
+test "unsync materializes symlinks and hardlinks back to standalone files and unregisters worktree" {
+    provide { std.sys.MemFs, Platform.Virtual, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("/wt1/bin")?
+        std.sys.Fs.make_dir_all("/wt2/bin")?
+
+        let payload = std.bytes.Bytes.with_capacity(40_000)
+        for i in 0..40_000u64 {
+            payload.push_byte(((i * 19 + 3) & 0xff).to_u8())
+        }
+        let data = std.bytes.Bytes.into_vec(payload)
+
+        std.sys.Fs.write("/wt1/bin/Lib.dll", data.clone())?
+        std.sys.Fs.write("/wt2/bin/Lib.dll", data.clone())?
+
+        let cfg = Config.default()
+        cfg.cache_dir = "/cache-unsync"
+        cfg.mode = .Symlink
+        cfg.min_size = 32_768
+
+        let repo1 = RepoContext {
+            is_git: false,
+            is_bare: false,
+            worktree_root: "/wt1",
+            main_root: "/wt1",
+            git_dir: "",
+            common_dir: "",
+            worktree_id: compute_worktree_id("/wt1"),
+        }
+        let repo2 = RepoContext {
+            is_git: false,
+            is_bare: false,
+            worktree_root: "/wt2",
+            main_root: "/wt1",
+            git_dir: "",
+            common_dir: "",
+            worktree_id: compute_worktree_id("/wt2"),
+        }
+
+        let eng1 = WorktreeEngine.open(repo1, cfg, false)?
+        let _ = sync_worktree(mut eng1)?
+        let eng2 = WorktreeEngine.open(repo2, cfg, false)?
+        let _ = sync_worktree(mut eng2)?
+
+        assert std.sys.Fs.lstat("/wt1/bin/Lib.dll")?.kind is .Symlink
+        assert std.sys.Fs.lstat("/wt2/bin/Lib.dll")?.kind is .Symlink
+
+        // Dry-run unsync on wt2 makes no mutations
+        let dry = unsync_worktree(repo2, cfg, false, true)?
+        assert dry.materialized == 1
+        assert dry.bytes_materialized == 40_000
+        assert std.sys.Fs.lstat("/wt2/bin/Lib.dll")?.kind is .Symlink
+
+        // Real unsync on wt2 materializes regular file, deletes state idx, unregisters wt2
+        let u2 = unsync_worktree(repo2, cfg, false, false)?
+        assert u2.materialized == 1
+        assert u2.errors == 0
+        assert std.sys.Fs.lstat("/wt2/bin/Lib.dll")?.kind is .File
+        assert std.sys.Fs.read("/wt2/bin/Lib.dll")? == data
+        assert !std.sys.Fs.exists(cas_state_index_path("/cache-unsync", repo2.worktree_id))?
+        assert cas_list_worktrees("/cache-unsync").len() == 1
+
+        // wt1 still works; unsyncing wt1 too allows GC to reclaim the blob completely
+        let u1 = unsync_worktree(repo1, cfg, false, false)?
+        assert u1.materialized == 1
+        assert std.sys.Fs.lstat("/wt1/bin/Lib.dll")?.kind is .File
+        assert std.sys.Fs.read("/wt1/bin/Lib.dll")? == data
+
+        let gc = cas_gc("/cache-unsync", 0, false)?
+        assert gc.removed_blobs == 1
+        assert gc.kept_blobs == 0
+    }
+}
+
+test "unsync materializes hardlinks to independent inodes" {
+    provide { std.sys.MemFs, Platform.Virtual, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("/hl1/obj")?
+        let payload = std.bytes.Bytes.with_capacity(40_000)
+        for i in 0..40_000u64 { payload.push_byte((i & 0xff).to_u8()) }
+        let data = std.bytes.Bytes.into_vec(payload)
+        std.sys.Fs.write("/hl1/obj/App.dll", data.clone())?
+
+        let cfg = Config.default()
+        cfg.cache_dir = "/cache-hl"
+        cfg.mode = .Hardlink
+        cfg.min_size = 32_768
+        let repo = RepoContext {
+            is_git: false,
+            is_bare: false,
+            worktree_root: "/hl1",
+            main_root: "/hl1",
+            git_dir: "",
+            common_dir: "",
+            worktree_id: compute_worktree_id("/hl1"),
+        }
+        let eng = WorktreeEngine.open(repo, cfg, false)?
+        let _ = sync_worktree(mut eng)?
+
+        let linked_st = std.sys.Fs.lstat("/hl1/obj/App.dll")?
+        let u = unsync_worktree(repo, cfg, false, false)?
+        assert u.materialized == 1
+        assert u.errors == 0
+
+        let after_st = std.sys.Fs.lstat("/hl1/obj/App.dll")?
+        assert after_st.kind is .File
+        assert after_st.inode != linked_st.inode
+        assert std.sys.Fs.read("/hl1/obj/App.dll")? == data
+    }
+}

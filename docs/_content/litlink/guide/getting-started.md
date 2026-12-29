@@ -93,3 +93,10 @@ When you delete old worktrees with `git worktree remove`, reclaim orphaned cache
 ```sh
 litlink gc
 ```
+
+To detach a worktree (or all worktrees) from the cache and materialize any symlinks or hardlinks back into standalone regular files:
+
+```sh
+litlink unsync                   # current worktree
+litlink unsync --all-worktrees --gc
+```
