@@ -147,10 +147,11 @@ jobs:
           fi
 
           # Smoke-test the native binary on a real two-worktree dedup pass.
-          SMOKE="$(mktemp -d)"
+          SMOKE="smoke-test"
+          rm -rf "$SMOKE"
           mkdir -p "$SMOKE/wt1/bin" "$SMOKE/wt2/bin"
-          python3 -c "open('$SMOKE/wt1/bin/Core.dll', 'wb').write(b'L' * 65536)"
-          python3 -c "open('$SMOKE/wt2/bin/Core.dll', 'wb').write(b'L' * 65536)"
+          python3 -c "open('smoke-test/wt1/bin/Core.dll', 'wb').write(b'L' * 65536)"
+          python3 -c "open('smoke-test/wt2/bin/Core.dll', 'wb').write(b'L' * 65536)"
           "./${BIN}" cache create "$SMOKE/cache" --min-size 16KB
           "./${BIN}" sync "$SMOKE/wt1" "$SMOKE/wt2" --cache "$SMOKE/cache"
           "./${BIN}" verify --cache "$SMOKE/cache"

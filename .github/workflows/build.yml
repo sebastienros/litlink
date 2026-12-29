@@ -82,11 +82,12 @@ jobs:
           "./${BIN}" --version
           "./${BIN}" help >/dev/null
 
-          SMOKE="$(mktemp -d)"
+          SMOKE="smoke-test"
+          rm -rf "$SMOKE"
           trap 'rm -rf "$SMOKE"' EXIT
           mkdir -p "$SMOKE/wt1/bin" "$SMOKE/wt2/bin"
-          python3 -c "open('$SMOKE/wt1/bin/App.dll', 'wb').write(b'A' * 65536)"
-          python3 -c "open('$SMOKE/wt2/bin/App.dll', 'wb').write(b'A' * 65536)"
+          python3 -c "open('smoke-test/wt1/bin/App.dll', 'wb').write(b'A' * 65536)"
+          python3 -c "open('smoke-test/wt2/bin/App.dll', 'wb').write(b'A' * 65536)"
           "./${BIN}" cache create "$SMOKE/cache" --min-size 16KB
           "./${BIN}" sync "$SMOKE/wt1" "$SMOKE/wt2" --cache "$SMOKE/cache"
           "./${BIN}" verify --cache "$SMOKE/cache"
