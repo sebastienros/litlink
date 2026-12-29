@@ -84,7 +84,7 @@ pub fn WorktreeEngine.open(
     let filter = FileFilter.new(repo.clone(), cfg.clone())
     let idx_path = cas_state_index_path(cfg.cache_dir.clone(), repo.worktree_id.clone())
     let index = StateIndex.load(idx_path)
-    WorktreeEngine {
+    let eng = WorktreeEngine {
         repo: repo.clone(),
         cfg: cfg.clone(),
         effective_mode: effective,
@@ -94,6 +94,29 @@ pub fn WorktreeEngine.open(
         seq: 0,
         dry_run: dry_run,
     }
+    if !dry_run {
+        let _ = eng.prune_internal_index_entries()
+    }
+    eng
+}
+
+/// Removes any stale `StateIndex` entries belonging to internal paths or nested worktrees
+/// (for example `.claude/worktrees/*` indexed by older versions before nested exclusion).
+pub fn WorktreeEngine.prune_internal_index_entries(mut eng: WorktreeEngine) -> u64 {
+    let stale: Vec<str> = []
+    let keys = eng.index.entries.keys_view()
+    for i in 0..keys.len() {
+        let rel = keys[i]
+        let abs = std.path.join(eng.repo.worktree_root, rel)
+        if eng.filter.is_internal_path(abs, rel) {
+            stale.push(rel.clone())
+        }
+    }
+    let count = stale.len()
+    for rel in stale {
+        eng.index.remove(rel)
+    }
+    count
 }
 
 /// Flushes the worktree's `StateIndex` to disk if modified (no-op in dry-run mode).

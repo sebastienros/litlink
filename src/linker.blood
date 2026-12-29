@@ -202,6 +202,19 @@ pub fn dedup_single_file(
         }
     }
 
+    // Already sharing physical CoW extents with the CAS blob (e.g. APFS F_LOG2PHYS)?
+    // Record in StateIndex and skip swap to avoid unnecessary new inodes / FSEvents echoes!
+    if mode is .Clone || mode is .Auto {
+        let wt_off = Platform.physical_offset(fd)
+        if wt_off is .Some(a) && a != 0 {
+            let b_off = query_file_phys_offset(blob_path.clone())
+            if b_off is .Some(b) && a == b {
+                index.record(rel_path, st2, hash_hex.clone(), .Clone)
+                return .AlreadyDeduped
+            }
+        }
+    }
+
     if dry_run {
         return .Deduplicated { hash: hash_hex, bytes_saved: snap1.size }
     }

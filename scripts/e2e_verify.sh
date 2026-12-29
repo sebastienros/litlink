@@ -381,4 +381,74 @@ python3 -c "assert open('$TMP_ROOT/cow-u2/bin/Big.dll', 'rb').read() == b'C' * 6
 pass "TEST 5: litlink unsync materialized symlinks, hardlinks, and APFS clones cleanly"
 
 echo ""
+echo "=== TEST 6: Nested Worktrees (.claude/worktrees/*) Isolation & F_LOG2PHYS No-Swap Fast-Exit ==="
+mkdir -p "$TMP_ROOT/nested-repo"
+cd "$TMP_ROOT/nested-repo"
+git init -q -b main
+git config user.email "test@example.com"
+git config user.name "Test User"
+printf "bin/\n.claude/\n" > .gitignore
+echo "hello" > README.md
+git add .gitignore README.md
+git commit -q -m "initial"
+
+mkdir -p "$TMP_ROOT/nested-repo/.claude/worktrees"
+git worktree add -q -b nested-child "$TMP_ROOT/nested-repo/.claude/worktrees/child-a"
+
+mkdir -p "$TMP_ROOT/nested-repo/bin" "$TMP_ROOT/nested-repo/.claude/worktrees/child-a/bin"
+python3 -c "open('$TMP_ROOT/nested-repo/bin/Shared.dll', 'wb').write(b'N' * 131072)"
+python3 -c "open('$TMP_ROOT/nested-repo/.claude/worktrees/child-a/bin/Shared.dll', 'wb').write(b'N' * 131072)"
+
+"$LITLINK" init --min-size 16KB
+NESTED_SYNC_ERR="$("$LITLINK" sync --all-worktrees 2>&1 >/dev/null)"
+echo "$NESTED_SYNC_ERR"
+echo "$NESTED_SYNC_ERR" | grep -q "✓ \[1/2\]" || fail "6: missing per-worktree progress line in sync --all-worktrees"
+
+# Verify parent state index has ZERO entries under .claude/worktrees/
+python3 -c "
+import glob, os
+cache = '$TMP_ROOT/nested-repo/.git/litlink'
+wts = {}
+for line in open(f'{cache}/worktrees.toml'):
+    line = line.strip()
+    if not line or line.startswith('#'): continue
+    wid, root = line.split('\t', 1)
+    wts[root] = wid
+parent_root = os.path.realpath('$TMP_ROOT/nested-repo')
+child_root = os.path.realpath('$TMP_ROOT/nested-repo/.claude/worktrees/child-a')
+p_lines = [l for l in open(f'{cache}/state/{wts[parent_root]}.idx') if not l.startswith('litlink-idx')]
+c_lines = [l for l in open(f'{cache}/state/{wts[child_root]}.idx') if not l.startswith('litlink-idx')]
+assert len(p_lines) == 1 and '.claude/worktrees/' not in p_lines[0], f'parent leaked nested worktree entries: {p_lines}'
+assert len(c_lines) == 1 and 'bin/Shared.dll' in c_lines[0], f'child missing own entry: {c_lines}'
+"
+
+NESTED_VERIFY="$("$LITLINK" verify)"
+echo "$NESTED_VERIFY"
+echo "$NESTED_VERIFY" | grep -q "2/2 verified sharing physical storage" || fail "6: expected 2/2 sharing across parent & nested worktree"
+
+# Delete state indexes and re-sync: F_LOG2PHYS fast-exit must preserve exact inodes with 0 redundant swaps!
+INO_P_BEFORE="$(python3 -c "import os; print(os.lstat('$TMP_ROOT/nested-repo/bin/Shared.dll').st_ino)")"
+INO_C_BEFORE="$(python3 -c "import os; print(os.lstat('$TMP_ROOT/nested-repo/.claude/worktrees/child-a/bin/Shared.dll').st_ino)")"
+rm -f "$TMP_ROOT/nested-repo/.git/litlink/state/"*.idx
+RESYNC_JSON="$("$LITLINK" sync --all-worktrees --json)"
+echo "resync after deleted idx: $RESYNC_JSON"
+python3 -c "
+import json, os
+d = json.loads('''$RESYNC_JSON''')
+assert d['already_deduped'] == 2 and d['deduplicated'] == 0, f'expected F_LOG2PHYS no-swap fast-exit, got {d}'
+assert os.lstat('$TMP_ROOT/nested-repo/bin/Shared.dll').st_ino == $INO_P_BEFORE, 'parent inode changed on already-cloned file!'
+assert os.lstat('$TMP_ROOT/nested-repo/.claude/worktrees/child-a/bin/Shared.dll').st_ino == $INO_C_BEFORE, 'child inode changed on already-cloned file!'
+"
+
+# Briefly run live watch --all-worktrees on nested layout and confirm zero ping-pong loop
+"$LITLINK" watch --all-worktrees --settle-ms 100 --min-size 16KB > "$TMP_ROOT/nested-watch.log" 2>&1 &
+NWPID=$!
+sleep 1.5
+kill -TERM "$NWPID" 2>/dev/null || true
+wait "$NWPID" || true
+cat "$TMP_ROOT/nested-watch.log"
+grep -q "deduplicated=0, cached_new=0" "$TMP_ROOT/nested-watch.log" || fail "6: watcher ping-ponged on nested worktree!"
+pass "TEST 6: Nested worktree (.claude/worktrees/*) excluded cleanly, F_LOG2PHYS skipped redundant swaps, and watch had zero ping-pong"
+
+echo ""
 echo "🎉 ALL END-TO-END TESTS PASSED!"

@@ -95,3 +95,42 @@ test "sync_worktree dry-run makes zero mutations" {
         assert std.sys.Fs.lstat("/wt1/bin/App.dll")?.kind is .File
     }
 }
+
+test "sync_worktree skips nested worktree directory and prunes stale nested index entries" {
+    provide { std.sys.MemFs, Platform.Virtual, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("/repo/bin")?
+        std.sys.Fs.make_dir_all("/repo/.claude/worktrees/child/bin")?
+        let big = std.bytes.Bytes.with_capacity(40_000)
+        for i in 0..40_000u64 { big.push_byte(((i * 5 + 1) & 0xff).to_u8()) }
+        let big_vec = std.bytes.Bytes.into_vec(big)
+        std.sys.Fs.write("/repo/bin/Parent.dll", big_vec.clone())?
+        std.sys.Fs.write("/repo/.claude/worktrees/child/bin/Child.dll", big_vec.clone())?
+
+        let cfg = Config.default()
+        cfg.cache_dir = "/cache-nested"
+        cfg.mode = .Symlink
+        cfg.min_size = 32_768
+        let repo_parent = RepoContext {
+            is_git: false,
+            is_bare: false,
+            worktree_root: "/repo",
+            main_root: "/repo",
+            git_dir: "",
+            common_dir: "",
+            worktree_id: compute_worktree_id("/repo"),
+        }
+        let eng = WorktreeEngine.open(repo_parent, cfg, false)?
+        // Seed a stale legacy entry pointing into the nested worktree before setting nested_roots
+        let child_st = std.sys.Fs.lstat("/repo/.claude/worktrees/child/bin/Child.dll")?
+        eng.index.record(".claude/worktrees/child/bin/Child.dll", child_st, "0000000000000000000000000000000000000000000000000000000000000000", .Symlink)
+        eng.filter.set_nested_roots(["/repo/.claude/worktrees/child"])
+        let pruned = eng.prune_internal_index_entries()
+        assert pruned == 1
+
+        let s = sync_worktree(mut eng)?
+        assert s.deduplicated == 1
+        assert eng.index.entries.len() == 1
+        // Child file must remain untouched by the parent engine
+        assert std.sys.Fs.lstat("/repo/.claude/worktrees/child/bin/Child.dll")?.kind is .File
+    }
+}

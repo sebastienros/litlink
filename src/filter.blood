@@ -16,6 +16,7 @@ pub enum FilterDecision {
 pub struct FileFilter {
     pub worktree_root: str
     pub cache_dir: str
+    pub nested_roots: Vec<str>
     pub min_size: u64
     pub skip_tracked: bool
     pub include_globs: Vec<walk.Glob>
@@ -42,9 +43,11 @@ pub fn FileFilter.new(repo: RepoContext, cfg: Config) -> FileFilter needs { std.
     } else {
         ""
     }
+    let nested = list_nested_worktrees(repo.clone())
     let f = FileFilter {
         worktree_root: strip_trailing_slash(repo.worktree_root),
         cache_dir: strip_trailing_slash(cfg.cache_dir),
+        nested_roots: nested,
         min_size: cfg.min_size,
         skip_tracked: cfg.skip_tracked,
         include_globs: inc,
@@ -59,6 +62,18 @@ pub fn FileFilter.new(repo: RepoContext, cfg: Config) -> FileFilter needs { std.
         let _ = f.reload_tracked_if_changed()
     }
     f
+}
+
+/// Updates the list of nested worktree roots that must be ignored by this worktree's filter.
+pub fn FileFilter.set_nested_roots(mut f: FileFilter, roots: Vec<str>) {
+    let cleaned: Vec<str> = []
+    for r in roots {
+        let c = strip_trailing_slash(r)
+        if !c.is_empty() && c != f.worktree_root && is_path_within(c, f.worktree_root) {
+            cleaned.push(c)
+        }
+    }
+    f.nested_roots = cleaned
 }
 
 /// Reloads tracked paths from `<git_dir>/index` only when the index file's `(mtime, size)` changed.
@@ -159,6 +174,11 @@ pub fn FileFilter.is_internal_path(f: FileFilter, abs_path: str, rel_path: str) 
     }
     if is_path_within(abs_path, f.cache_dir) {
         return true
+    }
+    for i in 0..f.nested_roots.len() {
+        if is_path_within(abs_path, f.nested_roots[i]) {
+            return true
+        }
     }
     if rel_path == ".git" || rel_path.starts_with(".git/") || rel_path.contains("/.git/") || rel_path.ends_with("/.git") {
         return true

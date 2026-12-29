@@ -18,22 +18,39 @@ pub fn format_local_hms() -> str needs { std.sys.Clock } {
     "$hp$h:$mp$m:$sp$s"
 }
 
-/// Synchronously scans and deduplicates a single worktree using `walk.Walk`.
-/// Prunes `.git/` and `<cache_dir>`, respects `FileFilter`, retries transient busy/writer races
-/// with exponential backoff, and saves the updated `StateIndex`.
-pub fn sync_worktree(
-    mut eng: WorktreeEngine,
-) -> DedupStats needs { std.sys.Fs, std.sys.Clock, Platform } fails { std.sys.IoError } {
-    sync_worktree_inner(mut eng, false)?
+priv fn spinner_frame(step: u64) -> str {
+    match step % 10u64 {
+        0 => "⠋",
+        1 => "⠙",
+        2 => "⠹",
+        3 => "⠸",
+        4 => "⠼",
+        5 => "⠴",
+        6 => "⠦",
+        7 => "⠧",
+        8 => "⠇",
+        _ => "⠏",
+    }
 }
 
-/// Same as `sync_worktree`, emitting periodic 2-second scan progress heartbeats to stderr.
-pub fn sync_worktree_with_progress(
-    mut eng: WorktreeEngine,
-    show_progress: bool,
-) -> DedupStats needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, Platform } fails { std.sys.IoError } {
-    let _ = eng.filter.reload_tracked_if_changed()
+priv fn write_tty_progress(text: str) needs { std.sys.Stdio } {
+    let buf = std.bytes.Bytes.with_capacity(text.len() + 8)
+    buf.push_byte(13u8)  // '\r'
+    buf.push_byte(27u8)  // ESC
+    buf.push_str("[2K")
+    buf.push_str(text)
+    let _ = std.sys.Stdio.write_err_bytes(buf.view_of()) catch {
+        std.sys.IoError { .. } => (),
+    }
+}
 
+priv fn clear_tty_line() needs { std.sys.Stdio } {
+    write_tty_progress("")
+}
+
+/// Builds `walk.Options` for `eng`, pruning `.git/`, the cache directory (if inside the worktree),
+/// and any nested sibling Git worktrees (e.g. `.claude/worktrees/*`).
+priv fn build_walk_options(eng: WorktreeEngine) -> walk.Options {
     let roots: Vec<std.path.OsPath> = []
     roots.push(std.path.OsPath.from_str(eng.repo.worktree_root.clone()))
 
@@ -41,7 +58,25 @@ pub fn sync_worktree_with_progress(
     excludes.push(walk.Glob.parse(".litlink.tmp.*"))
     excludes.push(walk.Glob.parse(".litlink.probe.*"))
 
-    let opts = walk.Options {
+    let clean_cache = strip_trailing_slash(eng.cfg.cache_dir)
+    if relative_to_root(eng.repo.worktree_root, clean_cache) is .Some(rel_cache) {
+        if !rel_cache.is_empty() {
+            excludes.push(walk.Glob.parse(rel_cache.clone()))
+            excludes.push(walk.Glob.parse("$rel_cache/**"))
+        }
+    }
+
+    for i in 0..eng.filter.nested_roots.len() {
+        let nr = eng.filter.nested_roots[i]
+        if relative_to_root(eng.repo.worktree_root, nr) is .Some(rel_nested) {
+            if !rel_nested.is_empty() {
+                excludes.push(walk.Glob.parse(rel_nested.clone()))
+                excludes.push(walk.Glob.parse("$rel_nested/**"))
+            }
+        }
+    }
+
+    walk.Options {
         roots: roots,
         hidden: true,
         no_ignore: true,
@@ -50,13 +85,20 @@ pub fn sync_worktree_with_progress(
         sorted: false,
         excludes: excludes,
     }
+}
+
+/// Synchronously scans and deduplicates a single worktree using `walk.Walk`.
+/// Prunes `.git/`, `<cache_dir>`, and nested worktrees; respects `FileFilter`; retries transient
+/// busy/writer races with exponential backoff; and saves the updated `StateIndex`.
+pub fn sync_worktree(
+    mut eng: WorktreeEngine,
+) -> DedupStats needs { std.sys.Fs, std.sys.Clock, Platform } fails { std.sys.IoError } {
+    let _ = eng.filter.reload_tracked_if_changed()
+    let opts = build_walk_options(eng)
     let walker = walk.Walk.new(move opts)
 
     let retry_paths: Vec<str> = []
     let clean_cache = strip_trailing_slash(eng.cfg.cache_dir)
-    let last_report_ns: u64 = std.sys.Clock.now()
-    let report_every_ns: u64 = 2_000_000_000
-    let seen_files: u64 = 0
 
     loop {
         let .Some(entry) = walker.next() else { break }
@@ -69,22 +111,11 @@ pub fn sync_worktree_with_progress(
         if is_path_within(abs_path, clean_cache) {
             continue
         }
-        seen_files += 1
         let disp = eng.process_path(abs_path.clone())
         match disp {
             .Done => (),
             .RetryBusy | .RetryModified => {
                 retry_paths.push(abs_path)
-            }
-        }
-        if show_progress && (seen_files & 63u64) == 0u64 {
-            let now_ns = std.sys.Clock.now()
-            if now_ns >= last_report_ns + report_every_ns {
-                let ts = format_local_hms()
-                std.sys.Stdio.eprintln(
-                    "[$ts] scanning ${eng.repo.worktree_root} (scanned=${eng.stats.scanned}, deduped=${eng.stats.deduplicated}, cached=${eng.stats.cached_new}, saved=${format_bytes(eng.stats.bytes_saved)})..."
-                )
-                last_report_ns = now_ns
             }
         }
     }
@@ -97,32 +128,32 @@ pub fn sync_worktree_with_progress(
     eng.stats.clone()
 }
 
-priv fn sync_worktree_inner(
+/// Same as `sync_worktree`, emitting live progress to stderr when `show_progress` is true:
+/// an inline ANSI spinner (every 150 ms) when stderr is a TTY, or clean timestamped lines
+/// (every 2 seconds) when redirected/piped (e.g. daemon logs).
+pub fn sync_worktree_with_progress(
     mut eng: WorktreeEngine,
-    _unused: bool,
-) -> DedupStats needs { std.sys.Fs, std.sys.Clock, Platform } fails { std.sys.IoError } {
+    show_progress: bool,
+    label: str,
+) -> DedupStats needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, Platform } fails { std.sys.IoError } {
     let _ = eng.filter.reload_tracked_if_changed()
-
-    let roots: Vec<std.path.OsPath> = []
-    roots.push(std.path.OsPath.from_str(eng.repo.worktree_root.clone()))
-
-    let excludes: Vec<walk.Glob> = []
-    excludes.push(walk.Glob.parse(".litlink.tmp.*"))
-    excludes.push(walk.Glob.parse(".litlink.probe.*"))
-
-    let opts = walk.Options {
-        roots: roots,
-        hidden: true,
-        no_ignore: true,
-        gitignore: .Never,
-        enter_git: false,
-        sorted: false,
-        excludes: excludes,
-    }
+    let opts = build_walk_options(eng)
     let walker = walk.Walk.new(move opts)
 
     let retry_paths: Vec<str> = []
     let clean_cache = strip_trailing_slash(eng.cfg.cache_dir)
+    let is_tty = show_progress && std.sys.Stdio.is_tty(2i32)
+    let display_label = if label.is_empty() { eng.repo.worktree_root.clone() } else { label.clone() }
+    let last_report_ns: u64 = std.sys.Clock.now()
+    let report_every_ns: u64 = if is_tty { 150_000_000u64 } else { 2_000_000_000u64 }
+    let spinner_step: u64 = 0
+    let tty_drawn = false
+
+    if is_tty {
+        let sp = spinner_frame(spinner_step)
+        write_tty_progress("$sp syncing $display_label ...")
+        tty_drawn = true
+    }
 
     loop {
         let .Some(entry) = walker.next() else { break }
@@ -142,6 +173,25 @@ priv fn sync_worktree_inner(
                 retry_paths.push(abs_path)
             }
         }
+        if show_progress {
+            let now_ns = std.sys.Clock.now()
+            if now_ns >= last_report_ns + report_every_ns {
+                if is_tty {
+                    spinner_step += 1
+                    let sp = spinner_frame(spinner_step)
+                    write_tty_progress(
+                        "$sp syncing $display_label | ${eng.stats.scanned} scanned · ${eng.stats.deduplicated} deduped (${format_bytes(eng.stats.bytes_saved)} saved) · ${eng.stats.cached_new} cached"
+                    )
+                    tty_drawn = true
+                } else {
+                    let ts = format_local_hms()
+                    std.sys.Stdio.eprintln(
+                        "[$ts] scanning $display_label (scanned=${eng.stats.scanned}, deduped=${eng.stats.deduplicated}, cached=${eng.stats.cached_new}, saved=${format_bytes(eng.stats.bytes_saved)})..."
+                    )
+                }
+                last_report_ns = now_ns
+            }
+        }
     }
 
     for p in retry_paths {
@@ -149,5 +199,8 @@ priv fn sync_worktree_inner(
     }
 
     eng.flush()?
+    if tty_drawn {
+        clear_tty_line()
+    }
     eng.stats.clone()
 }

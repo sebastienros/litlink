@@ -36,3 +36,36 @@ test "relative_to_root extracts clean relative paths" {
     assert relative_to_root("/repo/wt1/", "/repo/wt1/bin/App.dll") == .Some("bin/App.dll")
     assert relative_to_root("/repo/wt1", "/repo/wt10/bin/App.dll") == .None
 }
+
+test "filter excludes nested worktree roots and make_watch_config anchors them" {
+    provide { std.sys.MemFs } {
+        let repo = RepoContext {
+            is_git: false,
+            is_bare: false,
+            worktree_root: "/ws/main",
+            main_root: "/ws/main",
+            git_dir: "",
+            common_dir: "",
+            worktree_id: "0123456789abcdef",
+        }
+        let cfg = Config.default()
+        cfg.cache_dir = "/ws/main/.git/litlink"
+        cfg.min_size = 32_768
+
+        let f = FileFilter.new(repo, cfg)
+        f.set_nested_roots(["/ws/main/.claude/worktrees/feat-a", "/ws/sibling-wt"])
+
+        assert f.should_dedup("/ws/main/.claude/worktrees/feat-a/bin/App.dll", ".claude/worktrees/feat-a/bin/App.dll", .File, 128_000) == .SkipInternal
+        assert f.should_dedup("/ws/main/bin/App.dll", "bin/App.dll", .File, 128_000) == .Include
+
+        let wcfg = make_watch_config(["/ws/main", "/ws/main/.claude/worktrees/feat-a"], "/ws/main/.litlink")
+        let saw_nested = false
+        let saw_cache = false
+        for pat in wcfg.ignore {
+            if pat == "/.claude/worktrees/feat-a" { saw_nested = true }
+            if pat == "/.litlink" { saw_cache = true }
+        }
+        assert saw_nested
+        assert saw_cache
+    }
+}

@@ -8,22 +8,42 @@ pub struct PendingItem {
 }
 
 /// Builds a `watch.Config` appropriate for deduplicating build outputs (never ignores `.gitignore`d
-/// directories like `bin/` and `obj/`, but always excludes `.litlink.tmp.*` and the cache folder).
+/// directories like `bin/` and `obj/`, but excludes `.litlink.tmp.*`, the cache folder, and any
+/// child worktree root nested inside a parent worktree root).
 pub fn make_watch_config(worktree_roots: [str], cache_dir: str) -> watch.Config {
     let ignores: Vec<str> = [
         ".litlink.tmp.*",
         ".litlink.probe.*",
-        ".git/litlink",
-        ".git/objects",
-        ".git/logs",
-        ".git/refs",
-        ".git/hooks",
+        "/.git/litlink",
+        "/.git/objects",
+        "/.git/logs",
+        "/.git/refs",
+        "/.git/hooks",
     ]
+    let seen_ign: Set<str> = Set.new()
     let clean_cache = strip_trailing_slash(cache_dir)
     for i in 0..worktree_roots.len() {
-        if relative_to_root(worktree_roots[i], clean_cache) is .Some(rel_cache) {
+        let root_i = strip_trailing_slash(worktree_roots[i])
+        if relative_to_root(root_i, clean_cache) is .Some(rel_cache) {
             if !rel_cache.is_empty() {
-                ignores.push(rel_cache)
+                let anchored = "/$rel_cache"
+                if seen_ign.insert(anchored.clone()) {
+                    ignores.push(anchored)
+                }
+            }
+        }
+        for j in 0..worktree_roots.len() {
+            if i == j {
+                continue
+            }
+            let root_j = strip_trailing_slash(worktree_roots[j])
+            if relative_to_root(root_i, root_j) is .Some(rel_nested) {
+                if !rel_nested.is_empty() {
+                    let anchored = "/$rel_nested"
+                    if seen_ign.insert(anchored.clone()) {
+                        ignores.push(anchored)
+                    }
+                }
             }
         }
     }
@@ -31,6 +51,38 @@ pub fn make_watch_config(worktree_roots: [str], cache_dir: str) -> watch.Config 
         ignore: ignores,
         coalesce_ms: 50,
         gitignore: false,
+    }
+}
+
+/// Refreshes `nested_roots` on every active engine so parent worktrees always exclude child
+/// worktrees (including newly added `.claude/worktrees/*` checkouts) during scans and events.
+priv fn refresh_engine_nested_roots(
+    mut engines: Vec<WorktreeEngine>,
+    active_flags: [bool],
+    primary_repo: RepoContext,
+) needs { std.sys.Fs } {
+    let known: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    if primary_repo.is_git {
+        for wt in list_all_worktrees(primary_repo) {
+            let c = strip_trailing_slash(wt)
+            if seen.insert(c.clone()) {
+                known.push(c)
+            }
+        }
+    }
+    for i in 0..engines.len() {
+        if active_flags[i] {
+            let c = strip_trailing_slash(engines[i].repo.worktree_root)
+            if seen.insert(c.clone()) {
+                known.push(c)
+            }
+        }
+    }
+    for i in 0..engines.len() {
+        if active_flags[i] {
+            engines[i].filter.set_nested_roots(known.clone())
+        }
     }
 }
 
@@ -147,13 +199,18 @@ pub fn run_watcher(
     // Open WorktreeEngine per root
     let engines: Vec<WorktreeEngine> = []
     let active_flags: Vec<bool> = []
+    let last_overflow_ns: Vec<u64> = []
+    let overflow_pending: Vec<bool> = []
     let root_id_to_engine: Map<u32, u64> = Map.new()
     for r in target_roots {
         let rc = discover_repo(r)
         let eng = WorktreeEngine.open(rc, base_cfg, false)?
         engines.push(eng)
         active_flags.push(true)
+        last_overflow_ns.push(0)
+        overflow_pending.push(false)
     }
+    refresh_engine_nested_roots(mut engines, active_flags.view_of(), primary_repo)
 
     // Print startup banner IMMEDIATELY before initial sync so the terminal never looks hung
     if !quiet {
@@ -174,7 +231,8 @@ pub fn run_watcher(
                 let ts = format_local_hms()
                 std.sys.Stdio.eprintln("[$ts] syncing [${i + 1}/${engines.len()}] ${engines[i].repo.worktree_root} ...")
             }
-            let st = sync_worktree_with_progress(mut engines[i], !quiet)?
+            let lbl = "[${i + 1}/${engines.len()}] ${path_basename(engines[i].repo.worktree_root)}"
+            let st = sync_worktree_with_progress(mut engines[i], !quiet, lbl)?
             if !quiet {
                 let ts = format_local_hms()
                 std.sys.Stdio.eprintln(
@@ -229,6 +287,7 @@ pub fn run_watcher(
     let active_report_ns: u64 = 2_000_000_000         // 2 seconds when active
     let idle_heartbeat_ns: u64 = 30_000_000_000       // 30 seconds when idle
     let wt_check_interval_ns: u64 = 5_000_000_000     // 5 seconds liveness check for rm -rf worktrees
+    let overflow_cooldown_ns: u64 = 10_000_000_000    // 10 seconds min gap between overflow rescans per root
 
     // Rolling delta counters since last status line
     let win_events: u64 = 0
@@ -259,7 +318,7 @@ pub fn run_watcher(
 
         let check_worktrees = now_ns >= last_wt_check_ns + wt_check_interval_ns
 
-        // Handle kernel queue overflows via incremental rescan (or trigger worktree removal check)
+        // Handle kernel queue overflows via throttled incremental rescan (or trigger worktree removal check)
         overflows.clear()
         let n_ov = watcher.take_overflow(mut overflows)
         if n_ov > 0 {
@@ -272,14 +331,31 @@ pub fn run_watcher(
                         if !still_exists {
                             check_worktrees = true
                         } else {
-                            if !quiet {
-                                let ts = format_local_hms()
-                                std.sys.Stdio.eprintln("[$ts] event queue overflow — rescanning ${engines[ei].repo.worktree_root}")
-                            }
-                            let _ = sync_worktree_with_progress(mut engines[ei], !quiet) catch {
-                                std.sys.IoError { .. } => DedupStats {},
-                            }
+                            overflow_pending[ei] = true
                         }
+                    }
+                }
+            }
+        }
+        for ei in 0..engines.len() {
+            if active_flags[ei] && overflow_pending[ei] {
+                if last_overflow_ns[ei] == 0 || now_ns >= last_overflow_ns[ei] + overflow_cooldown_ns {
+                    overflow_pending[ei] = false
+                    last_overflow_ns[ei] = now_ns
+                    let still_exists = std.sys.Fs.exists(engines[ei].repo.worktree_root) catch {
+                        std.sys.IoError { .. } => false,
+                    }
+                    if !still_exists {
+                        check_worktrees = true
+                    } else {
+                        if !quiet {
+                            let ts = format_local_hms()
+                            std.sys.Stdio.eprintln("[$ts] event queue overflow — rescanning ${engines[ei].repo.worktree_root}")
+                        }
+                        let _ = sync_worktree_with_progress(mut engines[ei], !quiet, path_basename(engines[ei].repo.worktree_root)) catch {
+                            std.sys.IoError { .. } => DedupStats {},
+                        }
+                        last_overflow_ns[ei] = std.sys.Clock.now()
                     }
                 }
             }
@@ -392,6 +468,7 @@ pub fn run_watcher(
             }
 
             // Auto-attach newly added Git worktrees
+            let topology_changed = missing_registered
             if watch_all_worktrees && primary_repo.is_git {
                 for wt in list_all_worktrees(primary_repo) {
                     if seen_roots.insert(wt.clone()) {
@@ -405,6 +482,9 @@ pub fn run_watcher(
                             let idx_new = engines.len()
                             engines.push(new_eng)
                             active_flags.push(true)
+                            last_overflow_ns.push(0)
+                            overflow_pending.push(false)
+                            topology_changed = true
                             if watcher.attach(wt) is .Some(rid) {
                                 root_id_to_engine.insert(rid, idx_new)
                             }
@@ -415,6 +495,9 @@ pub fn run_watcher(
                         }
                     }
                 }
+            }
+            if topology_changed {
+                refresh_engine_nested_roots(mut engines, active_flags.view_of(), primary_repo)
             }
         }
 
