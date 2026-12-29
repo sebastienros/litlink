@@ -50,7 +50,7 @@ cd /path/to/my-repo
 litlink init
 ```
 
-This creates `<main-repo>/.litlink/` and appends `/.litlink/` to `.git/info/exclude`, so `git status` stays completely clean and tracked `.gitignore` is untouched.
+This creates `<main-repo>/.git/litlink/` (shared across all linked worktrees via Git's common directory), so `git status` stays clean, tracked `.gitignore` is untouched, and even `git clean -fdx` will never delete the cache.
 
 ### 2. Choose how you want to intercept builds
 

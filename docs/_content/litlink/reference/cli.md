@@ -9,7 +9,7 @@ litlink <command> [options]
 
 ## `litlink init`
 
-Initializes a local repo cache (default `<main-repo>/.litlink`), appends `/.litlink/` to `<common_dir>/info/exclude`, registers the current worktree, and probes filesystem CoW support.
+Initializes a local repo cache (default `<common-dir>/litlink`, i.e. `.git/litlink`, which is immune to `git clean -fdx`), registers the current worktree, and probes filesystem CoW support. If a custom `--cache` path sits inside the working tree outside `.git/`, it is automatically added to `<common_dir>/info/exclude`.
 
 ```sh
 litlink init [dir] [--cache <dir>] [--mode auto|clone|hardlink|symlink] [--min-size 32KB] [--settle-ms 300] [--all-files] [--write-config]

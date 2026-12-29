@@ -20,8 +20,8 @@ Relative `cache_dir` paths are resolved against `<main-repo>` when inside a Git 
 
 ```toml
 # Relative to main repo root, or absolute path.
-# Default: ".litlink" inside a Git repo, or "~/.cache/litlink/default" outside Git.
-cache_dir = ".litlink"
+# Default: "<common-dir>/litlink" (.git/litlink) inside a Git repo, or "~/.cache/litlink/default" outside Git.
+cache_dir = ".git/litlink"
 
 # Linking strategy: "auto" | "clone" | "hardlink" | "symlink"
 mode = "auto"

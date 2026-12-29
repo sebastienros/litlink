@@ -51,7 +51,7 @@ litlink gc
 
 - **Zero-copy APFS CoW Clones by default (`--mode auto`)**: On macOS APFS (`fclonefileat`) and Linux Btrfs/XFS (`FICLONE`), deduplicated files share physical SSD blocks while remaining regular files with independent `mtime`s, safe in-place overwrite semantics for `dotnet build`/`csc`, and a clean `git status`. Supports `--mode clone|hardlink|symlink`.
 - **Native background interception**: `litlink watch --all-worktrees --daemon` uses `FSEvents` (macOS), `inotify` (Linux), or `ReadDirectoryChangesExW` (Windows) and automatically attaches newly created `git worktree add` directories.
-- **Custom or local per-repo caches**: Defaults to `<main-repo>/.litlink` (added to `.git/info/exclude`, leaving tracked `.gitignore` untouched), or point `--cache` / `LITLINK_CACHE` / `.litlink.toml` at any custom cache path.
+- **Custom or local per-repo caches**: Defaults to `<common-dir>/litlink` (i.e. `.git/litlink` — naturally ignored by Git, shared across all worktrees, and immune to `git clean -fdx`), or point `--cache` / `LITLINK_CACHE` / `.litlink.toml` at any custom cache path.
 - **Zero source-code churn**: Skips Git-tracked source files (reading `.git/index` directly in pure Blood with zero `git` subprocesses) and small files (`< 32 KiB`) by default.
 - **Antivirus / Microsoft Defender resilient**: Reverse-clones cache misses without renaming worktree files, stages swaps via sibling temp files + atomic `rename()`, verifies `(dev, ino, size, mtime, ctime)` before and after hashing (TOCTOU guard), and retries transient `EACCES`/`EBUSY`/sharing-violation errors with exponential backoff.
 - **Tiny footprint**: `1.6 MB` native binary, `~2.1 MiB` peak RSS, zero garbage collection.

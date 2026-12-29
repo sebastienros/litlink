@@ -13,6 +13,7 @@ pub fn make_watch_config(worktree_roots: [str], cache_dir: str) -> watch.Config 
     let ignores: Vec<str> = [
         ".litlink.tmp.*",
         ".litlink.probe.*",
+        ".git/litlink",
         ".git/objects",
         ".git/logs",
         ".git/refs",

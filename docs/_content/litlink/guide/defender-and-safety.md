@@ -40,7 +40,7 @@ If Defender or another external process temporarily blocks access (`EACCES`, `EP
 
 ### 5. Reduced antivirus scan churn
 
-- On cache misses in `clone` mode, `litlink` reverse-clones the file into `.litlink/blobs/` without renaming or rewriting the worktree file.
+- On cache misses in `clone` mode, `litlink` reverse-clones the file into `.git/litlink/blobs/` without renaming or rewriting the worktree file.
 - Cached blobs have no executable extension (`.dll` / `.exe` / `.dylib`) and are stored read-only (`0444`).
 - `.litlink.tmp.*` and `<cache_dir>` are excluded from the watcher to guarantee zero feedback loops.
 

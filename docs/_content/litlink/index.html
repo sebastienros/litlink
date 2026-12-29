@@ -81,9 +81,9 @@ body_class: home
     <div class="ll-feature">
       <h3>Custom &amp; Local Caches</h3>
       <p>
-        Defaults to a local <code>.litlink/</code> folder inside your main repo (auto-excluded via
-        <code>.git/info/exclude</code>), or point <code>--cache</code> / <code>.litlink.toml</code> at any
-        custom per-repo or shared directory.
+        Defaults to <code>.git/litlink</code> inside your main repo (naturally ignored by Git, shared by
+        every worktree, and immune to <code>git clean -fdx</code>), or point <code>--cache</code> /
+        <code>.litlink.toml</code> at any custom per-repo or shared directory.
       </p>
     </div>
     <div class="ll-feature">

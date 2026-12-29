@@ -14,7 +14,7 @@ flowchart TD
     Filter --> Queue["Settle & Backoff Queue (300 ms quiet window)"]
     Queue -->|"O(1) stat match"| Index["Worktree StateIndex"]
     Queue -->|"New / modified"| Hash["SIMD BLAKE3 Streaming Hasher"]
-    Hash -->|"Cache miss (clone mode)"| Ingest["Reverse fclonefileat -> .litlink/blobs/ (no worktree swap!)"]
+    Hash -->|"Cache miss (clone mode)"| Ingest["Reverse fclonefileat -> .git/litlink/blobs/ (no worktree swap!)"]
     Hash -->|"Cache hit"| Swap["Sibling .litlink.tmp clone + restore mode & mtime + atomic rename()"]
     Swap --> Index
 ```
@@ -42,7 +42,7 @@ Run `litlink verify` on APFS: in addition to re-hashing every blob with BLAKE3, 
 
 ## Zero-replacement cache misses
 
-When a worktree produces a file hash not yet present in `.litlink/blobs/`, `litlink` in `clone` mode clones **from** the worktree file **into** `.litlink/tmp/` using `fclonefileat`, marks the cache copy `0444`, and atomically renames it into `.litlink/blobs/<xx>/<blake3>`.
+When a worktree produces a file hash not yet present in `.git/litlink/blobs/`, `litlink` in `clone` mode clones **from** the worktree file **into** `.git/litlink/tmp/` using `fclonefileat`, marks the cache copy `0444` (or `0555` if executable), and atomically renames it into `.git/litlink/blobs/<xx>/<blake3>`.
 
 Because both files already share the same APFS extents, **the original worktree file is never replaced, renamed, or re-scanned by antivirus**.
 

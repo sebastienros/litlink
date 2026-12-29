@@ -12,7 +12,7 @@ pub fn print_help() needs { std.sys.Stdio } fails { std.sys.IoError } {
           litlink <command> [options]
 
         COMMANDS:
-          init       Initialize a local repo cache (default: <main-repo>/.litlink, gitignored)
+          init       Initialize a local repo cache (default: <common-dir>/litlink, immune to git clean -fdx)
           cache      Create or inspect custom file caches (`cache create <dir>`, `cache info`)
           sync       Scan and deduplicate worktree build files on demand
           watch      Real-time FSEvents/inotify watcher (foreground or `--daemon`)
@@ -156,15 +156,17 @@ priv fn cmd_init(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Std
     )?
     cas_register_worktree(cfg.cache_dir.clone(), repo.worktree_id.clone(), repo.worktree_root.clone())?
 
-    // If cache resides inside main_root of a Git repo, add it to `<common_dir>/info/exclude`
+    // If a custom cache resides inside main_root (outside `.git`), add it to `<common_dir>/info/exclude`
     let excluded_added = false
     let excluded_pat = ""
     if repo.is_git && !repo.common_dir.is_empty() && !repo.main_root.is_empty() {
-        if relative_to_root(repo.main_root.clone(), cfg.cache_dir.clone()) is .Some(rel) {
-            if !rel.is_empty() {
-                let pat = "/$rel/"
-                excluded_pat = pat.clone()
-                excluded_added = ensure_local_git_exclude(repo.common_dir.clone(), pat)?
+        if !is_path_within(cfg.cache_dir, repo.common_dir) {
+            if relative_to_root(repo.main_root, cfg.cache_dir) is .Some(rel) {
+                if !rel.is_empty() {
+                    let pat = "/$rel/"
+                    excluded_pat = pat.clone()
+                    excluded_added = ensure_local_git_exclude(repo.common_dir, pat)?
+                }
             }
         }
     }

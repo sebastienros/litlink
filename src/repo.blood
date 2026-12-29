@@ -215,8 +215,8 @@ pub fn resolve_effective_config(
         e
     } else if !cfg.cache_dir.is_empty() {
         cfg.cache_dir.clone()
-    } else if repo.is_git && !repo.main_root.is_empty() {
-        std.path.join(repo.main_root, ".litlink")
+    } else if repo.is_git && !repo.common_dir.is_empty() {
+        std.path.join(repo.common_dir, "litlink")
     } else if home_dir is .Some(h) {
         std.path.join(std.path.join(std.path.join(h, ".cache"), "litlink"), "default")
     } else {

@@ -8,10 +8,10 @@ description: Configure local per-repository caches, shared multi-repo caches, si
 When you run `litlink init` inside a Git repository or linked worktree, `litlink`:
 
 1. Uses pure-Blood `pkg/git` discovery to locate `<common_dir>` (the shared `.git` directory of the main repository).
-2. Defaults the cache directory to `<main-repo>/.litlink`.
-3. Appends `/.litlink/` to `<common_dir>/info/exclude` so Git ignores the cache locally across all worktrees without editing the tracked `.gitignore`.
+2. Defaults the cache directory to `<common_dir>/litlink` (i.e. `<main-repo>/.git/litlink`).
+3. Because the cache lives inside `.git/`, it is naturally ignored by Git, automatically shared across all worktrees, and **immune to `git clean -fdx`**.
 
-Every linked worktree of that repository automatically resolves to the exact same `<main-repo>/.litlink` cache without extra flags.
+Every linked worktree of that repository automatically resolves to the exact same `<common_dir>/litlink` cache without extra flags. If you instead specify a custom cache inside the working tree (e.g. `litlink init --cache .litlink-cache`), `litlink` automatically adds it to `<common_dir>/info/exclude`.
 
 ## Creating custom caches
 
@@ -48,7 +48,7 @@ By default, `litlink` skips:
 Place a `.litlink.toml` file in the main repository root (or per worktree):
 
 ```toml
-cache_dir = ".litlink"
+cache_dir = ".git/litlink"
 mode = "auto"
 min_size = "16KB"
 skip_tracked = true

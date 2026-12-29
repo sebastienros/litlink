@@ -57,8 +57,8 @@ Run inside the main repository or any linked worktree:
 litlink init
 ```
 
-- Automatically discovers `<common_dir>` and defaults the cache to `<main-repo>/.litlink`.
-- Idempotently adds `/.litlink/` to `<common_dir>/info/exclude` so Git ignores it locally without touching tracked `.gitignore`.
+- Automatically discovers `<common_dir>` and defaults the cache to `<common_dir>/litlink` (i.e. `<main-repo>/.git/litlink`), which is shared by all worktrees, naturally ignored by Git, and immune to `git clean -fdx`.
+- If you pass a custom `--cache` path inside the main repo working tree (outside `.git/`), `litlink init` idempotently adds it to `<common_dir>/info/exclude` without touching tracked `.gitignore`.
 - Defaults: `--mode auto` (APFS `clone` on macOS, `hardlink`/`symlink` fallback elsewhere), `--min-size 32KB`, and `skip_tracked = true` (skips source files in `.git/index`).
 
 For a **custom cache** (e.g., shared across multiple repositories or on a specific folder):
@@ -128,7 +128,7 @@ litlink gc --max-age 7d --dry-run
 Resolution order: CLI flags > `LITLINK_CACHE` env var > `<worktree>/.litlink.toml` > `<main-repo>/.litlink.toml` > `<cache>/config.toml` > defaults.
 
 ```toml
-cache_dir = ".litlink"       # Relative to main repo root, or absolute path
+cache_dir = ".git/litlink"   # Relative to main repo root, or absolute path
 mode = "auto"                # auto | clone | hardlink | symlink
 min_size = 32768             # Minimum file size in bytes (or "32KB", "16KB", "0")
 skip_tracked = true          # Skip files tracked in .git/index (avoids source-code churn)

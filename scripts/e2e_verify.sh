@@ -10,11 +10,11 @@ fi
 TMP_ROOT="$(mktemp -d /tmp/litlink-e2e.XXXXXX)"
 cleanup() {
   # Stop any running daemon before removing temp dirs
-  if [[ -d "$TMP_ROOT/repo/.litlink" ]]; then
-    "$LITLINK" watch --stop --cache "$TMP_ROOT/repo/.litlink" >/dev/null 2>&1 || true
+  if [[ -d "$TMP_ROOT/repo/.git/litlink" ]]; then
+    "$LITLINK" watch --stop --cache "$TMP_ROOT/repo/.git/litlink" >/dev/null 2>&1 || true
   fi
-  if [[ -d "$TMP_ROOT/dotnet-repo/.litlink" ]]; then
-    "$LITLINK" watch --stop --cache "$TMP_ROOT/dotnet-repo/.litlink" >/dev/null 2>&1 || true
+  if [[ -d "$TMP_ROOT/dotnet-repo/.git/litlink" ]]; then
+    "$LITLINK" watch --stop --cache "$TMP_ROOT/dotnet-repo/.git/litlink" >/dev/null 2>&1 || true
   fi
   chmod -R u+w "$TMP_ROOT" 2>/dev/null || true
   rm -rf "$TMP_ROOT"
@@ -50,7 +50,7 @@ git worktree add -q -b feat-a "$TMP_ROOT/wt-a"
 git worktree add -q -b feat-b "$TMP_ROOT/wt-b"
 
 "$LITLINK" init
-[[ -d "$TMP_ROOT/repo/.litlink/blobs" ]] || fail "local .litlink cache missing"
+[[ -d "$TMP_ROOT/repo/.git/litlink/blobs" ]] || fail "local .git/litlink cache missing"
 [[ -z "$(git status --porcelain)" ]] || fail "git status dirty after litlink init"
 
 # Create identical large build outputs (256 KiB) + small files (1 KiB) in all 3 worktrees
@@ -97,7 +97,16 @@ echo "$VERIFY_AFTER_COW" | grep -q "1 ok, 0 corrupt" || fail "CAS corrupted afte
 for wt in "$TMP_ROOT/repo" "$TMP_ROOT/wt-a" "$TMP_ROOT/wt-b"; do
   [[ -z "$(git -C "$wt" status --porcelain)" ]] || fail "git status dirty in $wt"
 done
-pass "TEST 1: APFS CoW clones share physical extents, respect filters, isolate CoW writes, and keep git status clean"
+
+# Verify `git clean -fdx` on the base repository does NOT wipe the cache or break sibling worktrees
+git -C "$TMP_ROOT/repo" clean -fdx -q
+[[ -d "$TMP_ROOT/repo/.git/litlink/blobs" ]] || fail ".git/litlink cache was wiped by git clean -fdx!"
+python3 -c "
+b = open('$TMP_ROOT/wt-b/bin/Debug/BigLib.dll', 'rb').read()
+assert len(b) == 262144 and b[:17] == bytes([i % 251 for i in range(17)]), 'wt-b corrupted after git clean -fdx'
+"
+"$LITLINK" verify | grep -q "1 ok, 0 corrupt" || fail "verify failed after git clean -fdx"
+pass "TEST 1: APFS CoW clones share physical extents, survive git clean -fdx, isolate CoW writes, and keep git status clean"
 
 echo ""
 echo "=== TEST 2: Real dotnet build + Active Microsoft Defender + litlink run & watch daemon ==="
@@ -198,7 +207,7 @@ assert d['estimated_bytes_saved'] > 0, f'expected disk savings > 0, got {d}'
 
 cd "$TMP_ROOT/dotnet-repo"
 "$LITLINK" watch --stop
-[[ ! -f "$TMP_ROOT/dotnet-repo/.litlink/daemon.pid" ]] || fail "daemon.pid not cleaned up"
+[[ ! -f "$TMP_ROOT/dotnet-repo/.git/litlink/daemon.pid" ]] || fail "daemon.pid not cleaned up"
 
 # Confirm zero orphan .litlink.tmp.* files anywhere
 ORPHANS="$(find "$TMP_ROOT/dotnet-repo" "$TMP_ROOT/dotnet-wt-build" "$TMP_ROOT/dotnet-wt-daemon" -name ".litlink.tmp.*" 2>/dev/null || true)"
