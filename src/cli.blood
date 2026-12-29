@@ -1,6 +1,6 @@
 namespace litlink
 
-pub const LITLINK_VERSION: str = "0.1.2"
+pub const LITLINK_VERSION: str = "0.2.0"
 
 /// Prints top-level CLI usage information.
 pub fn print_help() needs { std.sys.Stdio } fails { std.sys.IoError } {
@@ -29,6 +29,8 @@ pub fn print_help() needs { std.sys.Stdio } fails { std.sys.IoError } {
           --min-size <size>      Minimum file size to deduplicate (default: 32KB, e.g. 16KB, 64KB, 0)
           --all-files            Also include git-tracked files (default skips tracked source code)
           --all-worktrees        Operate on all linked Git worktrees of the current repository
+          --jobs, -j <N>         Worker thread count for `sync` (default: auto, up to 12)
+          --skip-singletons      In `sync`, skip hashing unique-size files not present in cache
           --settle-ms <ms>       Quiet window before replacing a modified file (default: 300)
           --dry-run              Compute savings without modifying files or cache
           --json                 Emit machine-readable JSON output (`sync`, `stats`)
@@ -250,7 +252,16 @@ priv fn cmd_cache(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.St
 }
 
 /// Handles `litlink sync [path...] ...`
-priv fn cmd_sync(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, Platform } fails { ConfigError, std.sys.IoError } {
+priv fn cmd_sync(args: [str]) -> u8 needs {
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Clock,
+    std.sys.Stdio,
+    std.os.Libc,
+    walk.DarwinBulkSys,
+    Platform,
+    std.tasks.Tasks,
+} fails { ConfigError, std.sys.IoError } {
     let cli_cache: Option<str> = .None
     let mode_opt: Option<LinkMode> = .None
     let min_size_opt: Option<u64> = .None
@@ -259,6 +270,8 @@ priv fn cmd_sync(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clo
     let dry_run = false
     let json_out = false
     let quiet = false
+    let jobs: u64 = 0
+    let skip_singletons = false
     let paths: Vec<str> = []
 
     let i: u64 = 0
@@ -273,6 +286,21 @@ priv fn cmd_sync(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clo
         } else if a == "--min-size" && i + 1 < args.len() {
             min_size_opt = .Some(parse_size(args[i + 1])?)
             i += 2
+        } else if (a == "--jobs" || a == "-j") && i + 1 < args.len() {
+            let parsed = std.num.parse_u64(args[i + 1]) catch {
+                std.Malformed { .. } | std.Overflow { .. } => fail ConfigError.InvalidValue {
+                    key: "jobs",
+                    msg: "expected positive integer, got '${args[i + 1]}'",
+                },
+            }
+            if parsed == 0u64 {
+                fail ConfigError.InvalidValue { key: "jobs", msg: "must be >= 1" }
+            }
+            jobs = parsed
+            i += 2
+        } else if a == "--skip-singletons" {
+            skip_singletons = true
+            i += 1
         } else if a == "--all-files" {
             skip_tracked_opt = .Some(false)
             i += 1
@@ -322,6 +350,7 @@ priv fn cmd_sync(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clo
     let last_mode = base_cfg.mode
     let show_progress = !quiet && !json_out
     let multi = targets.len() > 1
+    let cas_catalog = CasCatalog.load(base_cfg.cache_dir.clone())
     for ti in 0..targets.len() {
         let t = targets[ti]
         let rc = discover_repo(t)
@@ -332,7 +361,7 @@ priv fn cmd_sync(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clo
         } else {
             path_basename(t)
         }
-        let s = sync_worktree_with_progress(mut eng, show_progress, label.clone())?
+        let s = sync_worktree_parallel(mut eng, mut cas_catalog, show_progress, label.clone(), jobs, skip_singletons)?
         if show_progress && multi {
             std.sys.Stdio.eprintln(
                 "✓ $label (${s.scanned} scanned, ${s.deduplicated} deduped, ${s.cached_new} cached, ${format_bytes(s.bytes_saved)} saved)"
@@ -499,7 +528,9 @@ priv fn cmd_watch(args: [str]) -> u8 needs {
     std.sys.Process,
     std.sys.Stdio,
     std.os.Libc,
+    walk.DarwinBulkSys,
     Platform,
+    std.tasks.Tasks,
 } fails { ConfigError, std.sys.IoError } {
     let cli_cache: Option<str> = .None
     let mode_opt: Option<LinkMode> = .None
@@ -628,7 +659,9 @@ priv fn cmd_run(args: [str]) -> u8 needs {
     std.sys.Process,
     std.sys.Stdio,
     std.os.Libc,
+    walk.DarwinBulkSys,
     Platform,
+    std.tasks.Tasks,
 } fails { ConfigError, std.sys.IoError } {
     let cli_cache: Option<str> = .None
     let mode_opt: Option<LinkMode> = .None
@@ -817,7 +850,13 @@ priv fn cmd_gc(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock
 }
 
 /// Handles `litlink verify [--cache <dir>]`
-priv fn cmd_verify(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, Platform } fails { ConfigError, std.sys.IoError } {
+priv fn cmd_verify(args: [str]) -> u8 needs {
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Stdio,
+    Platform,
+    std.tasks.Tasks,
+} fails { ConfigError, std.sys.IoError } {
     let cli_cache: Option<str> = .None
     let i: u64 = 0
     while i < args.len() {
@@ -834,7 +873,7 @@ priv fn cmd_verify(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.S
     let (env_cache, home) = read_env_paths()
     let repo = discover_repo(current_working_dir())
     let cfg = resolve_effective_config(repo, cli_cache, env_cache, home)?
-    let rep = cas_verify(cfg.cache_dir.clone())
+    let rep = cas_verify_parallel(cfg.cache_dir.clone())
 
     std.sys.Stdio.write_out("litlink verify (${cfg.cache_dir}):\n")?
     std.sys.Stdio.write_out("  blobs checked:   ${rep.blobs_checked} (${rep.blobs_ok} ok, ${rep.blobs_corrupt} corrupt, ${format_bytes(rep.bytes_verified)})\n")?
@@ -857,7 +896,9 @@ pub fn dispatch_cli(args: [str]) -> u8 needs {
     std.sys.Process,
     std.sys.Stdio,
     std.os.Libc,
+    walk.DarwinBulkSys,
     Platform,
+    std.tasks.Tasks,
 } fails { ConfigError, std.sys.IoError } {
     if args.is_empty() {
         print_help()?
