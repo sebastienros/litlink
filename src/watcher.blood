@@ -49,7 +49,7 @@ pub fn make_watch_config(worktree_roots: [str], cache_dir: str) -> watch.Config 
     }
     watch.Config {
         ignore: ignores,
-        coalesce_ms: 50,
+        coalesce_ms: 200,
         gitignore: false,
     }
 }
@@ -145,6 +145,11 @@ pub fn run_watcher(
         return 2
     }
 
+    let bg_sync_jobs: u64 = {
+        let w = std.tasks.Tasks.width()
+        if w < 1u64 { 1u64 } else if w > 4u64 { 4u64 } else { w }
+    }
+
     let primary_repo = discover_repo(initial_roots[0])
     let base_cfg = resolve_effective_config(
         primary_repo.clone(),
@@ -228,13 +233,14 @@ pub fn run_watcher(
 
     // Optional initial sync so existing build files are deduplicated immediately
     if initial_sync {
+        let init_cat = CasCatalog.load(base_cfg.cache_dir.clone())
         for i in 0..engines.len() {
             if !quiet {
                 let ts = format_local_hms()
                 std.sys.Stdio.eprintln("[$ts] syncing [${i + 1}/${engines.len()}] ${engines[i].repo.worktree_root} ...")
             }
             let lbl = "[${i + 1}/${engines.len()}] ${path_basename(engines[i].repo.worktree_root)}"
-            let st = sync_worktree_with_progress(mut engines[i], !quiet, lbl)?
+            let st = sync_worktree_parallel(mut engines[i], mut init_cat, !quiet, lbl, bg_sync_jobs, false)?
             if !quiet {
                 let ts = format_local_hms()
                 std.sys.Stdio.eprintln(
@@ -266,6 +272,43 @@ pub fn run_watcher(
         ""
     }
 
+    // Catch any worktree added during initial_sync before wt_admin_dir was attached
+    if watch_all_worktrees && primary_repo.is_git {
+        let attached_extra = false
+        for wt in list_all_worktrees(primary_repo) {
+            if seen_roots.insert(wt.clone()) {
+                let rc = discover_repo(wt)
+                let eng_opt: Option<WorktreeEngine> = try {
+                    .Some(WorktreeEngine.open(rc, base_cfg, false)?)
+                } catch {
+                    std.sys.IoError { .. } => .None,
+                }
+                if eng_opt is .Some(new_eng) {
+                    let idx_new = engines.len()
+                    engines.push(new_eng)
+                    active_flags.push(true)
+                    last_overflow_ns.push(0)
+                    overflow_pending.push(false)
+                    attached_extra = true
+                    if watcher.attach(wt) is .Some(rid) {
+                        root_id_to_engine.insert(rid, idx_new)
+                    }
+                    if !quiet {
+                        let ts = format_local_hms()
+                        std.sys.Stdio.eprintln("[$ts] auto-attached new worktree $wt")
+                    }
+                }
+            }
+        }
+        if attached_extra {
+            refresh_engine_nested_roots(mut engines, active_flags.view_of(), primary_repo)
+        }
+    }
+
+    // Drop to friendly background CPU priority (E-cores on Apple Silicon, nice +10 on POSIX)
+    // once streams are attached and live watching begins.
+    Platform.set_background_priority()
+
     if !quiet {
         let ts = format_local_hms()
         std.sys.Stdio.eprintln("[$ts] watching ${engines.len()} worktree(s) live (Ctrl-C to stop)")
@@ -278,6 +321,8 @@ pub fn run_watcher(
     }
 
     let pending: Map<str, PendingItem> = Map.new()
+    let earliest_due_ns: u64 = 0u64
+    let burst_dirty = false
     let batch: Vec<watch.Event> = []
     let overflows: Vec<watch.Overflow> = []
     let settle_ns: u64 = base_cfg.settle_ms * 1_000_000
@@ -285,10 +330,10 @@ pub fn run_watcher(
     let last_flush_ns: u64 = start_ns
     let last_report_ns: u64 = start_ns
     let last_wt_check_ns: u64 = start_ns
-    let flush_interval_ns: u64 = 2_000_000_000        // 2 seconds
+    let flush_interval_ns: u64 = 10_000_000_000       // 10 seconds (avoids rewriting multi-MB indexes constantly)
     let active_report_ns: u64 = 2_000_000_000         // 2 seconds when active
-    let idle_heartbeat_ns: u64 = 30_000_000_000       // 30 seconds when idle
-    let wt_check_interval_ns: u64 = 5_000_000_000     // 5 seconds liveness check for rm -rf worktrees
+    let idle_heartbeat_ns: u64 = 60_000_000_000       // 60 seconds when idle
+    let wt_check_interval_ns: u64 = 30_000_000_000    // 30 seconds fallback for raw rm -rf (git worktree remove is instant via FSEvents)
     let overflow_cooldown_ns: u64 = 10_000_000_000    // 10 seconds min gap between overflow rescans per root
 
     // Rolling delta counters since last status line
@@ -310,9 +355,22 @@ pub fn run_watcher(
             break
         }
 
-        // Wait up to 50ms for new filesystem events
+        // Compute adaptive kernel wait timeout: sleep 500ms when completely idle (2 wakeups/sec -> ~0% CPU),
+        // or wake right when the earliest settling/retry item matures.
+        let wait_ms: u64 = if !pending.is_empty() && earliest_due_ns > 0u64 {
+            let pre_ns = std.sys.Clock.now()
+            if earliest_due_ns <= pre_ns {
+                10u64
+            } else {
+                let rem_ms = (earliest_due_ns - pre_ns) / 1_000_000u64
+                if rem_ms < 25u64 { 25u64 } else if rem_ms > 500u64 { 500u64 } else { rem_ms }
+            }
+        } else {
+            500u64
+        }
+
         batch.clear()
-        let _ = watcher.next_batch(mut batch, 50) catch {
+        let _ = watcher.next_batch(mut batch, wait_ms) catch {
             std.sys.IoError { .. } => 0,
         }
 
@@ -354,7 +412,8 @@ pub fn run_watcher(
                             let ts = format_local_hms()
                             std.sys.Stdio.eprintln("[$ts] event queue overflow — rescanning ${engines[ei].repo.worktree_root}")
                         }
-                        let _ = sync_worktree_with_progress(mut engines[ei], !quiet, path_basename(engines[ei].repo.worktree_root)) catch {
+                        let ov_cat = CasCatalog.load(base_cfg.cache_dir.clone())
+                        let _ = sync_worktree_parallel(mut engines[ei], mut ov_cat, !quiet, path_basename(engines[ei].repo.worktree_root), bg_sync_jobs, false) catch {
                             std.sys.IoError { .. } => DedupStats {},
                         }
                         last_overflow_ns[ei] = std.sys.Clock.now()
@@ -382,16 +441,28 @@ pub fn run_watcher(
                 if engines[ei].filter.is_internal_path(p, rel) {
                     continue
                 }
+                // Drop Git-tracked source file edits early before inserting into pending queue
+                if engines[ei].filter.skip_tracked
+                    && engines[ei].filter.include_globs.is_empty()
+                    && engines[ei].filter.tracked.contains(rel)
+                {
+                    continue
+                }
                 win_events += 1
                 if ev.kind is .Delete {
                     engines[ei].index.remove(rel)
                     let _ = pending.remove(p)
                     win_deleted += 1
+                    burst_dirty = true
                 } else {
+                    let due = now_ns + settle_ns
                     pending.insert(p.clone(), PendingItem {
-                        due_ns: now_ns + settle_ns,
+                        due_ns: due,
                         attempts: 0,
                     })
+                    if earliest_due_ns == 0u64 || due < earliest_due_ns {
+                        earliest_due_ns = due
+                    }
                 }
             }
         }
@@ -503,10 +574,11 @@ pub fn run_watcher(
             }
         }
 
-        // Drain matured paths from pending settle/retry queue
-        if !pending.is_empty() {
+        // Drain matured paths from pending settle/retry queue (skip full scan until earliest_due_ns)
+        if !pending.is_empty() && now_ns >= earliest_due_ns {
             let ready_paths: Vec<str> = []
             let ready_attempts: Vec<u64> = []
+            let next_min_due: u64 = 0u64
             let keys = pending.keys_view()
             for i in 0..keys.len() {
                 let k = keys[i]
@@ -514,6 +586,8 @@ pub fn run_watcher(
                     if item.due_ns <= now_ns {
                         ready_paths.push(k.clone())
                         ready_attempts.push(item.attempts)
+                    } else if next_min_due == 0u64 || item.due_ns < next_min_due {
+                        next_min_due = item.due_ns
                     }
                 }
             }
@@ -539,6 +613,9 @@ pub fn run_watcher(
                         win_saved += d_saved
                         win_cached += d_cached
                         win_cached_bytes += d_cbytes
+                        if d_dedup > 0 || d_cached > 0 {
+                            burst_dirty = true
+                        }
                         if verbose && !quiet {
                             let ts = format_local_hms()
                             if d_dedup > 0 {
@@ -553,10 +630,14 @@ pub fn run_watcher(
                             engines[ei].stats.retries += 1
                             win_retries += 1
                             let backoff_ns = retry_backoff_ms(attempts) * 1_000_000
+                            let rdue = now_ns + backoff_ns
                             pending.insert(p, PendingItem {
-                                due_ns: now_ns + backoff_ns,
+                                due_ns: rdue,
                                 attempts: attempts + 1,
                             })
+                            if next_min_due == 0u64 || rdue < next_min_due {
+                                next_min_due = rdue
+                            }
                         } else if disp is .RetryBusy {
                             engines[ei].stats.deferred_busy += 1
                             win_busy += 1
@@ -568,6 +649,7 @@ pub fn run_watcher(
                     }
                 }
             }
+            earliest_due_ns = next_min_due
         }
 
         // Periodic status refresh (every 2s when active; every 30s heartbeat when idle)
@@ -635,13 +717,16 @@ pub fn run_watcher(
             }
         }
 
-        // Periodic state flush
-        if now_ns >= last_flush_ns + flush_interval_ns {
+        // Flush state indexes immediately when a build burst finishes settling (pending empty),
+        // or at most every 10s during sustained multi-minute builds.
+        let flush_now = (burst_dirty && pending.is_empty()) || (now_ns >= last_flush_ns + flush_interval_ns)
+        if flush_now {
             for i in 0..engines.len() {
                 if active_flags[i] {
                     let _ = engines[i].flush() catch { std.sys.IoError { .. } => () }
                 }
             }
+            burst_dirty = false
             last_flush_ns = now_ns
         }
     }

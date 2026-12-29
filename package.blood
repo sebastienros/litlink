@@ -1,9 +1,9 @@
 Package {
     name: "litlink"
-    version: "0.2.1"
+    version: "0.2.2"
     entry: "litlink.main"
     ffi: Ffi {
-        symbols: ["chmod", "litlink_phys_offset"]
+        symbols: ["chmod", "litlink_phys_offset", "litlink_set_bg_priority", "setpriority"]
         macos: Link {
             c_sources: ["src/platform_shim.c"]
         }

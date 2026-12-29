@@ -9,6 +9,10 @@ pub shareable extern service PosixSys {
     fn chmod_linux(path: std.ffi.CStr, mode: u32) -> i32 fails { std.os.Errno } = "chmod"
     @target(os = "macos")
     fn litlink_phys_offset(fd: i32, mut out_offset: u64) -> i32 fails { std.os.Errno } = "litlink_phys_offset"
+    @target(os = "macos")
+    fn litlink_set_bg_priority() -> i32 fails { std.os.Errno } = "litlink_set_bg_priority"
+    @target(os = "linux")
+    fn setpriority_linux(which: i32, who: u32, prio: i32) -> i32 fails { std.os.Errno } = "setpriority"
 }
 
 /// Platform filesystem & process helpers abstracted as a Blood service so unit tests can
@@ -31,6 +35,9 @@ pub shareable service Platform default Platform.Live {
     fn physical_offset(fd: std.os.Fd) -> Option<u64>
     /// Whether this platform provider supports real host OS clones.
     fn supports_clone_probe() -> bool
+    /// Hints the OS scheduler to run this watcher at low/background CPU priority
+    /// (macOS Apple Silicon E-cores via QOS_CLASS_UTILITY + nice +10; Linux nice +10).
+    fn set_background_priority()
 }
 
 priv fn errno_to_io(code: i32, path: str) -> std.sys.IoError {
@@ -155,6 +162,19 @@ pub layer Platform.Live: Platform needs { std.sys.Fs, std.sys.Process, std.os.Li
             _ => false,
         }
     }
+
+    fn set_background_priority() {
+        match std.os.target() {
+            .MacOs => {
+                let _ = PosixSys.litlink_set_bg_priority() catch { std.os.Errno { .. } => 0i32 }
+            }
+            .Linux => {
+                // PRIO_PROCESS = 0, who = 0 (current process), nice = +10
+                let _ = PosixSys.setpriority_linux(0i32, 0u32, 10i32) catch { std.os.Errno { .. } => 0i32 }
+            }
+            _ => (),
+        }
+    }
 }
 
 /// Pure in-memory Platform layer for deterministic unit tests under `std.sys.MemFs`.
@@ -184,6 +204,8 @@ pub layer Platform.Virtual: Platform {
     fn supports_clone_probe() -> bool {
         false
     }
+
+    fn set_background_priority() {}
 }
 
 /// Identifies transient contention / lock / Defender inspection errors that merit retry + backoff.
