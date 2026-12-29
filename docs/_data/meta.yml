@@ -1,0 +1,6 @@
+title: litlink
+tagline: Transparent file deduplication for Git worktrees & builds
+base: /litlink/
+repo: https://github.com/sebastienros/litlink
+edit: https://github.com/sebastienros/litlink/edit/main/docs/
+index_pages: [/litlink/guide/, /litlink/reference/]

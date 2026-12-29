@@ -1,0 +1,789 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    width: 1280px;
+    height: 720px;
+    overflow: hidden;
+    background: #0d0a12;
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", system-ui, sans-serif;
+  }
+  canvas { display: block; width: 1280px; height: 720px; }
+</style>
+</head>
+<body>
+<canvas id="c" width="1280" height="720"></canvas>
+<script>
+const canvas = document.getElementById('c');
+const ctx = canvas.getContext('2d');
+const W = 1280, H = 720;
+
+const C = {
+  bg0: '#0d0a12',
+  bg1: '#16101e',
+  card: '#191323',
+  cardBorder: '#312541',
+  termBg: '#100c16',
+  termBar: '#1c1627',
+  text: '#f4f1f8',
+  muted: '#a499b5',
+  dim: '#6d627d',
+  accent: '#ff5a4e',
+  amber: '#f59e0b',
+  green: '#22c55e',
+  cyan: '#38bdf8',
+  purple: '#a78bfa',
+  redSoft: 'rgba(255, 90, 78, 0.16)',
+  greenSoft: 'rgba(34, 197, 94, 0.16)',
+  cyanSoft: 'rgba(56, 189, 248, 0.15)',
+  amberSoft: 'rgba(245, 158, 11, 0.15)',
+};
+
+const SANS = '-apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", system-ui, sans-serif';
+const MONO = '"SF Mono", Menlo, Monaco, Consolas, "JetBrains Mono", monospace';
+
+function clamp(v, lo, hi) { return Math.max(lo, Math.min(hi, v)); }
+function easeOutCubic(x) { const t = clamp(x, 0, 1); return 1 - Math.pow(1 - t, 3); }
+function easeInOut(x) { const t = clamp(x, 0, 1); return t < 0.5 ? 2*t*t : 1 - Math.pow(-2*t+2, 2)/2; }
+function lerp(a, b, t) { return a + (b - a) * clamp(t, 0, 1); }
+
+function roundRect(x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.roundRect(x, y, w, h, r);
+}
+
+function drawCard(x, y, w, h, r = 14, fill = C.card, stroke = C.cardBorder) {
+  roundRect(x, y, w, h, r);
+  ctx.fillStyle = fill;
+  ctx.fill();
+  if (stroke) {
+    ctx.strokeStyle = stroke;
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
+  }
+}
+
+function drawBadge(x, y, text, color, bg) {
+  ctx.font = `600 13px ${SANS}`;
+  const tw = ctx.measureText(text).width;
+  const padX = 12, h = 26;
+  roundRect(x, y, tw + padX * 2, h, 13);
+  ctx.fillStyle = bg;
+  ctx.fill();
+  ctx.strokeStyle = color;
+  ctx.globalAlpha *= 0.45;
+  ctx.lineWidth = 1;
+  ctx.stroke();
+  ctx.globalAlpha = 1;
+  ctx.fillStyle = color;
+  ctx.textBaseline = 'middle';
+  ctx.fillText(text, x + padX, y + h / 2 + 0.5);
+  return tw + padX * 2;
+}
+
+function drawBackground(t) {
+  const grad = ctx.createLinearGradient(0, 0, W, H);
+  grad.addColorStop(0, '#0d0914');
+  grad.addColorStop(0.55, '#130e1c');
+  grad.addColorStop(1, '#1a0f18');
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, W, H);
+
+  // Subtle grid
+  ctx.strokeStyle = 'rgba(255,255,255,0.025)';
+  ctx.lineWidth = 1;
+  for (let x = 0; x < W; x += 64) {
+    ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, H); ctx.stroke();
+  }
+  for (let y = 0; y < H; y += 64) {
+    ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(W, y); ctx.stroke();
+  }
+
+  // Soft ambient glow
+  const g1 = ctx.createRadialGradient(220, 120, 10, 220, 120, 420);
+  g1.addColorStop(0, 'rgba(255, 90, 78, 0.09)');
+  g1.addColorStop(1, 'rgba(255, 90, 78, 0)');
+  ctx.fillStyle = g1;
+  ctx.fillRect(0, 0, W, H);
+
+  const g2 = ctx.createRadialGradient(1080, 620, 10, 1080, 620, 440);
+  g2.addColorStop(0, 'rgba(56, 189, 248, 0.07)');
+  g2.addColorStop(1, 'rgba(56, 189, 248, 0)');
+  ctx.fillStyle = g2;
+  ctx.fillRect(0, 0, W, H);
+}
+
+function drawLogoMark(x, y, size) {
+  const s = size / 128;
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.scale(s, s);
+  roundRect(8, 8, 112, 112, 24);
+  const bg = ctx.createLinearGradient(0, 0, 128, 128);
+  bg.addColorStop(0, '#18121e');
+  bg.addColorStop(1, '#2b1220');
+  ctx.fillStyle = bg;
+  ctx.fill();
+  ctx.strokeStyle = 'rgba(255,90,78,0.5)';
+  ctx.lineWidth = 3;
+  ctx.stroke();
+
+  const acc = ctx.createLinearGradient(36, 34, 92, 100);
+  acc.addColorStop(0, '#ff5a4e');
+  acc.addColorStop(1, '#f59e0b');
+  ctx.strokeStyle = acc;
+  ctx.lineWidth = 6;
+  ctx.lineCap = 'round';
+  [[36,38],[64,34],[92,38]].forEach(([px, py]) => {
+    ctx.beginPath(); ctx.moveTo(px, py); ctx.lineTo(64, 82); ctx.stroke();
+  });
+  ctx.fillStyle = '#f8fafc';
+  [[36,38],[64,34],[92,38]].forEach(([px, py]) => {
+    ctx.beginPath(); ctx.arc(px, py, 9, 0, Math.PI * 2); ctx.fill();
+  });
+  roundRect(45, 76, 38, 25, 7);
+  ctx.fillStyle = acc;
+  ctx.fill();
+  ctx.strokeStyle = '#18121e';
+  ctx.lineWidth = 4.5;
+  ctx.beginPath(); ctx.moveTo(55, 88.5); ctx.lineTo(73, 88.5); ctx.stroke();
+  ctx.restore();
+}
+
+function drawTopBar(stepNum, stepTitle, subtitle, progressFrac) {
+  drawLogoMark(44, 24, 42);
+  ctx.textBaseline = 'middle';
+  ctx.font = `700 22px ${SANS}`;
+  ctx.fillStyle = C.text;
+  ctx.fillText('litlink', 96, 38);
+  ctx.font = `500 13px ${SANS}`;
+  ctx.fillStyle = C.muted;
+  ctx.fillText('Transparent deduplication for Git worktrees & builds', 96, 58);
+
+  // Step indicator pill on right
+  const stepText = `STEP ${stepNum} / 5  •  ${stepTitle}`;
+  ctx.font = `600 13px ${SANS}`;
+  const tw = ctx.measureText(stepText).width;
+  const px = W - 44 - (tw + 28);
+  roundRect(px, 31, tw + 28, 30, 15);
+  ctx.fillStyle = 'rgba(255, 90, 78, 0.14)';
+  ctx.fill();
+  ctx.strokeStyle = 'rgba(255, 90, 78, 0.4)';
+  ctx.lineWidth = 1;
+  ctx.stroke();
+  ctx.fillStyle = '#ff8a80';
+  ctx.fillText(stepText, px + 14, 46.5);
+
+  // Divider
+  ctx.fillStyle = 'rgba(255,255,255,0.06)';
+  ctx.fillRect(44, 82, W - 88, 1);
+
+  // Bottom caption bar (replaces voiceover with crisp readable explanation!)
+  drawCard(44, H - 82, W - 88, 54, 12, 'rgba(22, 16, 31, 0.94)', 'rgba(255, 90, 78, 0.35)');
+  ctx.fillStyle = C.accent;
+  roundRect(58, H - 67, 5, 24, 2.5);
+  ctx.fill();
+  ctx.font = `500 17px ${SANS}`;
+  ctx.fillStyle = C.text;
+  ctx.textBaseline = 'middle';
+  ctx.fillText(subtitle, 76, H - 54.5);
+
+  // Thin progress line at very bottom
+  ctx.fillStyle = 'rgba(255,255,255,0.08)';
+  ctx.fillRect(44, H - 16, W - 88, 4);
+  const pg = ctx.createLinearGradient(44, 0, W - 44, 0);
+  pg.addColorStop(0, C.accent);
+  pg.addColorStop(1, C.amber);
+  ctx.fillStyle = pg;
+  ctx.fillRect(44, H - 16, (W - 88) * clamp(progressFrac, 0, 1), 4);
+}
+
+function drawTerminal(x, y, w, h, title, lines, localT) {
+  drawCard(x, y, w, h, 14, C.termBg, '#2f253f');
+  // Titlebar
+  roundRect(x, y, w, 34, [14, 14, 0, 0]);
+  ctx.fillStyle = C.termBar;
+  ctx.fill();
+  ctx.fillStyle = '#2a2038';
+  ctx.fillRect(x, y + 34, w, 1);
+
+  [['#ff5f56', x+18], ['#ffbd2e', x+36], ['#27c93f', x+54]].forEach(([col, cx]) => {
+    ctx.beginPath(); ctx.arc(cx, y + 17, 5.5, 0, Math.PI * 2);
+    ctx.fillStyle = col; ctx.fill();
+  });
+  ctx.font = `500 12.5px ${MONO}`;
+  ctx.fillStyle = C.muted;
+  ctx.textBaseline = 'middle';
+  ctx.fillText(title, x + 76, y + 17.5);
+
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(x + 14, y + 40, w - 28, h - 50);
+  ctx.clip();
+
+  let cy = y + 54;
+  const lineH = 22;
+  ctx.font = `400 13.5px ${MONO}`;
+  ctx.textBaseline = 'middle';
+
+  for (const item of lines) {
+    if (localT < item.at) break;
+    if (item.cmd) {
+      const elapsed = localT - item.at;
+      const chars = Math.min(item.cmd.length, Math.floor(elapsed * 42));
+      const typed = item.cmd.slice(0, chars);
+      ctx.fillStyle = C.accent;
+      ctx.fillText('$', x + 18, cy);
+      ctx.fillStyle = '#f8fafc';
+      ctx.fillText(typed, x + 34, cy);
+      if (chars < item.cmd.length) {
+        const cw = ctx.measureText(typed).width;
+        ctx.fillStyle = C.amber;
+        ctx.fillRect(x + 36 + cw, cy - 8, 8, 16);
+      }
+    } else {
+      ctx.fillStyle = item.color || '#cbd5e1';
+      ctx.fillText(item.text || '', x + 18, cy);
+    }
+    cy += lineH;
+  }
+  ctx.restore();
+}
+
+function wrapText(text, x, y, maxW, lineH, font, color) {
+  ctx.font = font;
+  ctx.fillStyle = color;
+  ctx.textBaseline = 'top';
+  const words = text.split(' ');
+  let line = '';
+  let cy = y;
+  for (const w of words) {
+    const test = line ? line + ' ' + w : w;
+    if (ctx.measureText(test).width > maxW && line) {
+      ctx.fillText(line, x, cy);
+      line = w;
+      cy += lineH;
+    } else {
+      line = test;
+    }
+  }
+  if (line) ctx.fillText(line, x, cy);
+  return cy + lineH;
+}
+
+// =========================================================================
+// SCENE 1 (0 - 7s): The Problem — Git Worktree Build Duplication
+// =========================================================================
+function renderScene1(localT, globalFrac) {
+  drawTopBar(1, 'THE PROBLEM',
+    'Git worktrees share .git history, but every dotnet build duplicates identical bin/ and obj/ files across every worktree.',
+    globalFrac);
+
+  ctx.textBaseline = 'top';
+  ctx.font = `700 30px ${SANS}`;
+  ctx.fillStyle = C.text;
+  ctx.fillText('Why multiple Git worktrees eat your SSD', 44, 102);
+  ctx.font = `400 17px ${SANS}`;
+  ctx.fillStyle = C.muted;
+  ctx.fillText('4 worktrees of the same .NET repo → 4× copies of the exact same assemblies, PDBs & native hosts', 44, 142);
+
+  const worktrees = [
+    { name: 'main', branch: 'main', files: ['SharedLib.dll  (420 MB)', 'Roslyn.dll     (380 MB)', 'App.runtime    (400 MB)'] },
+    { name: 'wt-auth', branch: 'feat/oauth', files: ['SharedLib.dll  (420 MB)', 'Roslyn.dll     (380 MB)', 'App.runtime    (400 MB)'] },
+    { name: 'wt-perf', branch: 'perf/simd', files: ['SharedLib.dll  (420 MB)', 'Roslyn.dll     (380 MB)', 'App.runtime    (400 MB)'] },
+    { name: 'wt-fix', branch: 'fix/retry', files: ['SharedLib.dll  (420 MB)', 'Roslyn.dll     (380 MB)', 'App.runtime    (400 MB)'] },
+  ];
+
+  const cardW = 280, gap = 24, startX = 44, cardY = 190, cardH = 264;
+  let visibleCount = 0;
+
+  worktrees.forEach((wt, idx) => {
+    const appear = easeOutCubic((localT - idx * 0.85) / 0.55);
+    if (appear <= 0) return;
+    visibleCount += appear;
+    const x = startX + idx * (cardW + gap);
+    const y = cardY + (1 - appear) * 22;
+
+    ctx.save();
+    ctx.globalAlpha = appear;
+    drawCard(x, y, cardW, cardH, 14, C.card, idx === 0 ? '#423359' : 'rgba(255, 90, 78, 0.45)');
+
+    ctx.font = `700 18px ${MONO}`;
+    ctx.fillStyle = C.text;
+    ctx.textBaseline = 'top';
+    ctx.fillText(wt.name + '/', x + 18, y + 18);
+    drawBadge(x + 150, y + 15, wt.branch, C.cyan, C.cyanSoft);
+
+    ctx.font = `600 12px ${SANS}`;
+    ctx.fillStyle = C.muted;
+    ctx.fillText('bin/Debug/ + obj/Debug/', x + 18, y + 54);
+
+    wt.files.forEach((f, fi) => {
+      const fy = y + 84 + fi * 44;
+      drawCard(x + 16, fy, cardW - 32, 34, 8, idx === 0 ? '#231b31' : 'rgba(255, 90, 78, 0.12)',
+               idx === 0 ? '#3b2e52' : 'rgba(255, 90, 78, 0.4)');
+      ctx.font = `500 12.5px ${MONO}`;
+      ctx.fillStyle = idx === 0 ? '#e2e8f0' : '#fca5a5';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(f, x + 28, fy + 17.5);
+    });
+
+    ctx.font = `600 13px ${SANS}`;
+    ctx.fillStyle = idx === 0 ? C.muted : C.accent;
+    ctx.textBaseline = 'top';
+    ctx.fillText(idx === 0 ? '1.2 GB on disk (original)' : '+1.2 GB duplicated bytes', x + 18, y + 228);
+    ctx.restore();
+  });
+
+  // Animated Disk Usage Meter
+  const totalGB = 1.2 * Math.max(1, visibleCount);
+  const meterY = 486;
+  drawCard(44, meterY, W - 88, 122, 14, '#151020', '#312541');
+
+  ctx.textBaseline = 'top';
+  ctx.font = `600 16px ${SANS}`;
+  ctx.fillStyle = C.text;
+  ctx.fillText('Physical Disk Used Across Worktrees (Without litlink)', 68, meterY + 20);
+
+  ctx.font = `700 28px ${MONO}`;
+  ctx.fillStyle = totalGB > 1.8 ? C.accent : C.text;
+  const gbText = `${totalGB.toFixed(1)} GB`;
+  ctx.fillText(gbText, W - 68 - ctx.measureText(gbText).width, meterY + 14);
+
+  // Bar background
+  const barX = 68, barY = meterY + 58, barW = W - 136, barH = 26;
+  roundRect(barX, barY, barW, barH, 8);
+  ctx.fillStyle = '#241c33';
+  ctx.fill();
+
+  const fillFrac = clamp(totalGB / 5.0, 0, 1);
+  const origFrac = 1.2 / 5.0;
+  roundRect(barX, barY, barW * fillFrac, barH, 8);
+  ctx.fillStyle = C.accent;
+  ctx.fill();
+  roundRect(barX, barY, barW * Math.min(origFrac, fillFrac), barH, 8);
+  ctx.fillStyle = C.cyan;
+  ctx.fill();
+
+  ctx.font = `500 13px ${SANS}`;
+  ctx.fillStyle = C.cyan;
+  ctx.fillText('■ Unique build data (1.2 GB)', barX, meterY + 94);
+  ctx.fillStyle = C.accent;
+  ctx.fillText(`■ Redundant duplicates (+${Math.max(0, totalGB - 1.2).toFixed(1)} GB wasted)`, barX + 240, meterY + 94);
+}
+
+// =========================================================================
+// SCENE 2 (7 - 15s): Setup in 2 Commands (`litlink init` + `watch --daemon`)
+// =========================================================================
+function renderScene2(localT, globalFrac) {
+  drawTopBar(2, 'ZERO-FRICTION SETUP',
+    'Initialize a local gitignored cache once, then start the native FSEvents background watcher across all worktrees.',
+    globalFrac);
+
+  const termLines = [
+    { at: 0.2, cmd: 'litlink init' },
+    { at: 1.0, text: 'Initialized litlink cache:', color: '#94a3b8' },
+    { at: 1.15, text: '  cache:        /repo/.litlink', color: '#38bdf8' },
+    { at: 1.3, text: '  mode:         clone (configured: auto)', color: '#22c55e' },
+    { at: 1.45, text: '  min_size:     32.0 KiB', color: '#e2e8f0' },
+    { at: 1.6, text: '  skip_tracked: true', color: '#e2e8f0' },
+    { at: 1.75, text: '  git exclude:  added \'/.litlink/\' to .git/info/exclude', color: '#f59e0b' },
+    { at: 2.3, text: '' },
+    { at: 2.5, cmd: 'git status --short' },
+    { at: 3.3, text: '(clean — tracked .gitignore untouched!)', color: '#22c55e' },
+    { at: 3.9, text: '' },
+    { at: 4.1, cmd: 'litlink watch --all-worktrees --daemon' },
+    { at: 5.5, text: 'litlink daemon started (pid 71795, cache=/repo/.litlink)', color: '#22c55e' },
+    { at: 6.1, text: '' },
+    { at: 6.2, cmd: 'git worktree add ../wt-new feat/new' },
+    { at: 7.2, text: '[daemon] auto-attached new worktree /wt-new', color: '#38bdf8' },
+  ];
+
+  drawTerminal(44, 102, 710, 514, 'zsh — ~/github/my-dotnet-repo', termLines, localT);
+
+  // Right explanation cards
+  const rx = 778, rw = W - rx - 44;
+  const cards = [
+    {
+      at: 0.9,
+      badge: 'LOCAL OR CUSTOM CACHE',
+      badgeColor: C.cyan, badgeBg: C.cyanSoft,
+      title: 'Zero repo pollution',
+      body: 'Defaults to <main-repo>/.litlink and writes to .git/info/exclude automatically. Or pass --cache <dir> to share one cache across repos.'
+    },
+    {
+      at: 2.8,
+      badge: 'ZERO CHURN ON SOURCE CODE',
+      badgeColor: C.amber, badgeBg: C.amberSoft,
+      title: 'Skips tracked & tiny files',
+      body: 'Reads .git/index directly in pure Blood (zero git subprocesses) to skip source files and anything < 32 KiB. Focuses strictly on heavy build artifacts.'
+    },
+    {
+      at: 4.8,
+      badge: 'NATIVE FSEVENTS DAEMON',
+      badgeColor: C.green, badgeBg: C.greenSoft,
+      title: 'Auto-attaches new worktrees',
+      body: 'Watches <common_dir>/worktrees/ so every future git worktree add is intercepted automatically — no wrapper needed for dotnet build.'
+    },
+  ];
+
+  cards.forEach((card, i) => {
+    const a = easeOutCubic((localT - card.at) / 0.55);
+    if (a <= 0) return;
+    const cy = 102 + i * 176 + (1 - a) * 18;
+    ctx.save();
+    ctx.globalAlpha = a;
+    drawCard(rx, cy, rw, 160, 14, C.card, C.cardBorder);
+    drawBadge(rx + 18, cy + 16, card.badge, card.badgeColor, card.badgeBg);
+    ctx.font = `700 18px ${SANS}`;
+    ctx.fillStyle = C.text;
+    ctx.textBaseline = 'top';
+    ctx.fillText(card.title, rx + 18, cy + 52);
+    wrapText(card.body, rx + 18, cy + 80, rw - 36, 20, `400 13.5px ${SANS}`, C.muted);
+    ctx.restore();
+  });
+}
+
+// =========================================================================
+// SCENE 3 (15 - 23.5s): How Interception & APFS CoW Cloning Works
+// =========================================================================
+function renderScene3(localT, globalFrac) {
+  drawTopBar(3, 'HOW IT WORKS',
+    'Plain dotnet build writes normally; litlink settles, hashes with SIMD BLAKE3, and swaps in a zero-copy APFS CoW clone.',
+    globalFrac);
+
+  // Left: live plain dotnet build
+  const termLines = [
+    { at: 0.2, cmd: 'cd ../wt-auth && dotnet build' },
+    { at: 1.2, text: '  SharedLib -> bin/Debug/net11.0/SharedLib.dll', color: '#94a3b8' },
+    { at: 1.5, text: '  SampleApp -> bin/Debug/net11.0/SampleApp.dll', color: '#94a3b8' },
+    { at: 1.9, text: 'Build succeeded. (0.39s)', color: '#22c55e' },
+    { at: 2.5, text: '' },
+    { at: 2.6, text: '# Behind the scenes in litlink daemon:', color: '#6d627d' },
+    { at: 3.0, text: '[fsevents] settled bin/Debug/net11.0/SharedLib.dll', color: '#38bdf8' },
+    { at: 3.6, text: '[blake3]   9a4f7c...e81b  (420.0 KiB) -> CACHE HIT', color: '#f59e0b' },
+    { at: 4.3, text: '[clone]    fclonefileat -> .litlink.tmp.71795.4', color: '#a78bfa' },
+    { at: 4.9, text: '[meta]     restored mode 0644 & exact mtime', color: '#a78bfa' },
+    { at: 5.5, text: '[toctou]   (dev, ino, size, mtime) unchanged OK', color: '#22c55e' },
+    { at: 6.1, text: '[swap]     atomic rename() -> 0 ENOENT window', color: '#22c55e' },
+    { at: 6.7, text: '[index]    recorded new inode (echo suppressed)', color: '#94a3b8' },
+  ];
+
+  drawTerminal(44, 102, 566, 514, 'Transparent build interception', termLines, localT);
+
+  // Right: Animated Architecture Flow Diagram
+  const dx = 634, dw = W - dx - 44;
+  drawCard(dx, 102, dw, 514, 14, '#140f1d', C.cardBorder);
+
+  ctx.textBaseline = 'top';
+  ctx.font = `700 18px ${SANS}`;
+  ctx.fillStyle = C.text;
+  ctx.fillText('Zero-Copy APFS Physical Extent Sharing', dx + 22, 122);
+  ctx.font = `400 13.5px ${SANS}`;
+  ctx.fillStyle = C.muted;
+  ctx.fillText('Both worktree files remain normal files pointing to the same SSD blocks', dx + 22, 148);
+
+  // Top two worktree file nodes
+  const boxW = 248, boxH = 92;
+  const b1x = dx + 28, b2x = dx + dw - boxW - 28, by = 196;
+
+  drawCard(b1x, by, boxW, boxH, 12, '#1f182c', C.cyan);
+  ctx.font = `700 14px ${MONO}`;
+  ctx.fillStyle = C.cyan;
+  ctx.fillText('main/bin/SharedLib.dll', b1x + 14, by + 16);
+  ctx.font = `400 12.5px ${SANS}`;
+  ctx.fillStyle = C.text;
+  ctx.fillText('Regular file • own mtime • CoW', b1x + 14, by + 42);
+  ctx.fillStyle = C.muted;
+  ctx.fillText('Cache miss: cloned → CAS', b1x + 14, by + 64);
+
+  const hitProgress = easeInOut((localT - 3.6) / 1.8);
+  drawCard(b2x, by, boxW, boxH, 12, '#1f182c', hitProgress > 0.5 ? C.green : C.amber);
+  ctx.font = `700 14px ${MONO}`;
+  ctx.fillStyle = hitProgress > 0.5 ? C.green : C.amber;
+  ctx.fillText('wt-auth/bin/SharedLib.dll', b2x + 14, by + 16);
+  ctx.font = `400 12.5px ${SANS}`;
+  ctx.fillStyle = C.text;
+  ctx.fillText(hitProgress > 0.5 ? 'Regular file • own mtime • CoW' : 'Freshly built by dotnet...', b2x + 14, by + 42);
+  ctx.fillStyle = hitProgress > 0.5 ? C.green : C.amber;
+  ctx.fillText(hitProgress > 0.5 ? 'Swapped via atomic rename()' : 'Hashing with BLAKE3...', b2x + 14, by + 64);
+
+  // Central CAS Blob box
+  const casW = 340, casH = 82, casX = dx + (dw - casW) / 2, casY = 344;
+  drawCard(casX, casY, casW, casH, 12, '#241626', C.accent);
+  ctx.font = `700 14px ${MONO}`;
+  ctx.fillStyle = '#ff8a80';
+  ctx.fillText('.litlink/blobs/9a/9a4f7c...e81b', casX + 18, casY + 16);
+  ctx.font = `400 13px ${SANS}`;
+  ctx.fillStyle = C.text;
+  ctx.fillText('Immutable 0444 blob (no .dll extension)', casX + 18, casY + 42);
+  ctx.fillStyle = C.muted;
+  ctx.fillText('Content-addressed via BLAKE3', casX + 18, casY + 60);
+
+  // Connecting lines worktrees -> CAS -> Physical Disk Block
+  ctx.lineWidth = 3;
+  ctx.strokeStyle = C.cyan;
+  ctx.beginPath(); ctx.moveTo(b1x + boxW/2, by + boxH); ctx.lineTo(casX + 70, casY); ctx.stroke();
+
+  ctx.strokeStyle = hitProgress > 0.5 ? C.green : 'rgba(245,158,11,0.5)';
+  ctx.setLineDash(hitProgress > 0.5 ? [] : [6, 6]);
+  ctx.beginPath(); ctx.moveTo(b2x + boxW/2, by + boxH); ctx.lineTo(casX + casW - 70, casY); ctx.stroke();
+  ctx.setLineDash([]);
+
+  // Animated pulse dot along wt-auth -> CAS
+  if (localT > 3.2 && localT < 6.4) {
+    const p = ((localT - 3.2) % 1.2) / 1.2;
+    const px = lerp(b2x + boxW/2, casX + casW - 70, p);
+    const py = lerp(by + boxH, casY, p);
+    ctx.beginPath(); ctx.arc(px, py, 6, 0, Math.PI * 2);
+    ctx.fillStyle = C.green; ctx.fill();
+  }
+
+  // Physical SSD extent block at bottom
+  const ssdW = 548, ssdH = 98, ssdX = dx + (dw - ssdW) / 2, ssdY = 486;
+  drawCard(ssdX, ssdY, ssdW, ssdH, 12, 'rgba(34, 197, 94, 0.12)', C.green);
+  ctx.strokeStyle = C.green;
+  ctx.lineWidth = 3;
+  ctx.beginPath(); ctx.moveTo(casX + casW/2, casY + casH); ctx.lineTo(ssdX + ssdW/2, ssdY); ctx.stroke();
+
+  ctx.font = `700 15px ${MONO}`;
+  ctx.fillStyle = C.green;
+  ctx.fillText('ONE PHYSICAL APFS EXTENT ON SSD', ssdX + 20, ssdY + 18);
+  ctx.font = `400 13.5px ${SANS}`;
+  ctx.fillStyle = C.text;
+  ctx.fillText('F_LOG2PHYS offset: 0x00048e2000 (identical across all worktrees!)', ssdX + 20, ssdY + 46);
+  ctx.fillStyle = C.muted;
+  ctx.fillText('Edit or rebuild in wt-auth? APFS Copy-on-Write isolates only changed blocks.', ssdX + 20, ssdY + 68);
+}
+
+// =========================================================================
+// SCENE 4 (23.5 - 30.5s): Why Better Than Symlinks & Resilient to Defender
+// =========================================================================
+function renderScene4(localT, globalFrac) {
+  drawTopBar(4, 'WHY IT WORKS IN REAL LIFE',
+    'CoW clones beat symlinks for dotnet build, and atomic swaps + backoff keep Microsoft Defender from ever breaking a build.',
+    globalFrac);
+
+  ctx.textBaseline = 'top';
+  ctx.font = `700 28px ${SANS}`;
+  ctx.fillStyle = C.text;
+  ctx.fillText('Engineered for real builds, real editors, and real antivirus', 44, 102);
+
+  // Comparison table card
+  drawCard(44, 152, W - 88, 224, 14, C.card, C.cardBorder);
+  const cols = [64, 380, 680, 960];
+  const headers = ['Capability', 'Naive Symlinks', 'Hardlinks', 'litlink (APFS CoW)'];
+  ctx.font = `700 14px ${SANS}`;
+  headers.forEach((h, i) => {
+    ctx.fillStyle = i === 3 ? C.green : C.muted;
+    ctx.fillText(h, cols[i], 172);
+  });
+  ctx.fillStyle = '#2d223d';
+  ctx.fillRect(60, 198, W - 120, 1);
+
+  const rows = [
+    ['Zero extra disk blocks', 'Yes', 'Yes', 'Yes (shared extents)'],
+    ['dotnet build in-place overwrite', 'Fails EACCES or corrupts', 'Fails EACCES (0444)', '100% transparent CoW'],
+    ['Independent mtime (MSBuild)', 'No (breaks incremental!)', 'No (shared inode)', 'Yes (CoreCompile skipped)'],
+    ['git status cleanliness', 'Typechange if tracked', 'Clean', 'Clean (regular file)'],
+    ['Cross-volume fallback', 'Supported', 'Same volume', 'Auto (--mode symlink)'],
+  ];
+
+  rows.forEach((r, ri) => {
+    const a = easeOutCubic((localT - 0.3 - ri * 0.25) / 0.35);
+    if (a <= 0) return;
+    const ry = 212 + ri * 31;
+    ctx.save();
+    ctx.globalAlpha = a;
+    ctx.font = `500 14px ${SANS}`;
+    ctx.fillStyle = C.text; ctx.fillText(r[0], cols[0], ry);
+    ctx.fillStyle = ri === 1 || ri === 2 ? '#fca5a5' : C.muted; ctx.fillText(r[1], cols[1], ry);
+    ctx.fillStyle = ri === 1 || ri === 2 ? '#fcd34d' : C.muted; ctx.fillText(r[2], cols[2], ry);
+    ctx.fillStyle = C.green; ctx.font = `600 14px ${SANS}`; ctx.fillText('✓  ' + r[3], cols[3], ry);
+    ctx.restore();
+  });
+
+  // Three bottom engineering pillar cards
+  const pillars = [
+    {
+      at: 2.0,
+      badge: 'DEFENDER RESILIENT', color: C.green, bg: C.greenSoft,
+      title: 'Never fights wdavdaemon',
+      lines: [
+        '• Atomic rename() has zero ENOENT window',
+        '• Open Defender fds finish reading intact',
+        '• Cache miss clones → CAS without touching target',
+        '• Transient EACCES/EBUSY retries w/ backoff'
+      ]
+    },
+    {
+      at: 3.1,
+      badge: 'RACE-SAFE SWAPS', color: C.cyan, bg: C.cyanSoft,
+      title: 'Zero silent corruption',
+      lines: [
+        '• 300ms quiet settle window per path',
+        '• Verifies (dev, ino, size, mtime, ctime) 3×',
+        '• Active writers abort swap cleanly & retry',
+        '• Guaranteed temp cleanup on every exit path'
+      ]
+    },
+    {
+      at: 4.2,
+      badge: 'BUILT IN BLOOD', color: C.accent, bg: C.redSoft,
+      title: 'Tiny & blazingly fast',
+      lines: [
+        '• 1.6 MB native binary, ~2.1 MiB peak RSS',
+        '• Zero GC pauses, compile-time memory safety',
+        '• SIMD BLAKE3 streaming (constant memory)',
+        '• Cross-platform: macOS, Linux, Windows'
+      ]
+    }
+  ];
+
+  const pw = 378, pgap = 29;
+  pillars.forEach((p, idx) => {
+    const a = easeOutCubic((localT - p.at) / 0.5);
+    if (a <= 0) return;
+    const px = 44 + idx * (pw + pgap);
+    const py = 398 + (1 - a) * 18;
+    ctx.save();
+    ctx.globalAlpha = a;
+    drawCard(px, py, pw, 218, 14, C.card, C.cardBorder);
+    drawBadge(px + 18, py + 18, p.badge, p.color, p.bg);
+    ctx.font = `700 18px ${SANS}`;
+    ctx.fillStyle = C.text;
+    ctx.textBaseline = 'top';
+    ctx.fillText(p.title, px + 18, py + 56);
+    p.lines.forEach((ln, li) => {
+      ctx.font = `400 13.5px ${SANS}`;
+      ctx.fillStyle = C.muted;
+      ctx.fillText(ln, px + 18, py + 92 + li * 27);
+    });
+    ctx.restore();
+  });
+}
+
+// =========================================================================
+// SCENE 5 (30.5 - 38s): Real Results, Verify & Get Started
+// =========================================================================
+function renderScene5(localT, globalFrac) {
+  drawTopBar(5, 'VERIFY & GET STARTED',
+    'Inspect disk savings, verify BLAKE3 + physical extent sharing, and install in one command on macOS, Linux, or Windows.',
+    globalFrac);
+
+  const termLines = [
+    { at: 0.2, cmd: 'litlink stats' },
+    { at: 0.9, text: 'litlink cache stats:', color: '#94a3b8' },
+    { at: 1.05, text: '  mode:         clone (configured: auto)', color: '#22c55e' },
+    { at: 1.2, text: '  blobs:        20 unique (755.4 KiB physical)', color: '#38bdf8' },
+    { at: 1.35, text: '  worktrees:    3 live (42 files, 1.9 MiB logical)', color: '#e2e8f0' },
+    { at: 1.5, text: '  disk saved:   1.2 MiB (62% reclaimed)', color: '#22c55e' },
+    { at: 2.0, text: '' },
+    { at: 2.2, cmd: 'litlink verify' },
+    { at: 3.0, text: '  blobs checked:  20 (20 ok, 0 corrupt)', color: '#22c55e' },
+    { at: 3.2, text: '  worktree links: 42/42 verified sharing physical storage', color: '#22c55e' },
+    { at: 3.8, text: '' },
+    { at: 4.0, cmd: 'litlink gc' },
+    { at: 4.8, text: '  worktrees: 3 live, 1 pruned  •  reclaimed 412.0 MiB', color: '#f59e0b' },
+  ];
+
+  drawTerminal(44, 102, 626, 360, 'litlink stats • verify • gc', termLines, localT);
+
+  // Right: Before vs After Disk Savings Card
+  const rx = 694, rw = W - rx - 44;
+  drawCard(rx, 102, rw, 360, 14, C.card, C.cardBorder);
+  ctx.textBaseline = 'top';
+  ctx.font = `700 20px ${SANS}`;
+  ctx.fillStyle = C.text;
+  ctx.fillText('4 Worktrees — Before vs After', rx + 22, 124);
+
+  const shrink = easeInOut((localT - 1.2) / 1.4);
+
+  // Before bar
+  ctx.font = `600 13.5px ${SANS}`;
+  ctx.fillStyle = C.muted;
+  ctx.fillText('Without litlink (4× full copies)', rx + 22, 168);
+  ctx.fillStyle = C.accent;
+  ctx.font = `700 15px ${MONO}`;
+  ctx.fillText('4.80 GB', rx + rw - 92, 166);
+  roundRect(rx + 22, 194, rw - 44, 28, 8);
+  ctx.fillStyle = C.accent;
+  ctx.fill();
+
+  // After bar (animates down from 4.8 GB to 1.28 GB!)
+  const afterGB = lerp(4.80, 1.28, shrink);
+  const afterFrac = afterGB / 4.80;
+  ctx.font = `600 13.5px ${SANS}`;
+  ctx.fillStyle = C.text;
+  ctx.fillText('With litlink (APFS CoW clones)', rx + 22, 246);
+  ctx.fillStyle = C.green;
+  ctx.font = `700 15px ${MONO}`;
+  ctx.fillText(`${afterGB.toFixed(2)} GB`, rx + rw - 92, 244);
+  roundRect(rx + 22, 272, rw - 44, 28, 8);
+  ctx.fillStyle = '#241c33';
+  ctx.fill();
+  roundRect(rx + 22, 272, (rw - 44) * afterFrac, 28, 8);
+  ctx.fillStyle = C.green;
+  ctx.fill();
+
+  // Big savings callout
+  const savedPct = Math.round((1 - afterFrac) * 100);
+  drawCard(rx + 22, 326, rw - 44, 114, 12, 'rgba(34, 197, 94, 0.12)', 'rgba(34, 197, 94, 0.45)');
+  ctx.font = `800 40px ${MONO}`;
+  ctx.fillStyle = C.green;
+  ctx.fillText(`-${savedPct}%`, rx + 42, 344);
+  ctx.font = `700 17px ${SANS}`;
+  ctx.fillStyle = C.text;
+  ctx.fillText('Physical disk saved', rx + 188, 352);
+  ctx.font = `400 13.5px ${SANS}`;
+  ctx.fillStyle = C.muted;
+  ctx.fillText('Zero workflow changes for devs or AI agents', rx + 188, 378);
+  ctx.fillText('Works with dotnet build, Cargo, Node & more', rx + 188, 399);
+
+  // Bottom Install Strip
+  drawCard(44, 484, W - 88, 132, 14, '#140f1e', 'rgba(255, 90, 78, 0.45)');
+  drawBadge(66, 500, 'INSTALL NOW', C.accent, C.redSoft);
+  ctx.font = `600 14px ${SANS}`;
+  ctx.fillStyle = C.muted;
+  ctx.textBaseline = 'middle';
+  ctx.fillText('Docs & Agent Skill:  https://sebastienros.github.io/litlink/', 196, 513);
+  ctx.textBaseline = 'top';
+
+  ctx.font = `600 13px ${MONO}`;
+  ctx.fillStyle = C.cyan;
+  ctx.fillText('macOS / Linux:', 66, 544);
+  ctx.fillStyle = '#f8fafc';
+  ctx.fillText('curl -fsSL https://github.com/sebastienros/litlink/releases/latest/download/install.sh | sh', 194, 544);
+
+  ctx.fillStyle = C.amber;
+  ctx.fillText('Windows pwsh:', 66, 574);
+  ctx.fillStyle = '#f8fafc';
+  ctx.fillText('irm https://github.com/sebastienros/litlink/releases/latest/download/install.ps1 | iex', 194, 574);
+}
+
+window.TOTAL_SECONDS = 38.0;
+window.renderAt = function(t) {
+  ctx.clearRect(0, 0, W, H);
+  drawBackground(t);
+  const frac = t / window.TOTAL_SECONDS;
+
+  if (t < 7.0) {
+    renderScene1(t, frac);
+  } else if (t < 15.0) {
+    renderScene2(t - 7.0, frac);
+  } else if (t < 23.5) {
+    renderScene3(t - 15.0, frac);
+  } else if (t < 30.5) {
+    renderScene4(t - 23.5, frac);
+  } else {
+    renderScene5(t - 30.5, frac);
+  }
+};
+
+window.renderAt(0);
+</script>
+</body>
+</html>

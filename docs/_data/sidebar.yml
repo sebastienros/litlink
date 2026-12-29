@@ -1,0 +1,24 @@
+- label: Guide
+  href: /litlink/guide/
+  items:
+    - label: Getting started
+      items:
+        - /litlink/guide/
+        - /litlink/guide/getting-started/
+        - /litlink/guide/custom-caches/
+    - label: Architecture & safety
+      items:
+        - /litlink/guide/how-it-works/
+        - /litlink/guide/defender-and-safety/
+    - label: AI Coding Agents
+      items:
+        - /litlink/guide/agent-skill/
+
+- label: Reference
+  href: /litlink/reference/
+  items:
+    - label: Reference
+      items:
+        - /litlink/reference/
+        - /litlink/reference/cli/
+        - /litlink/reference/configuration/

@@ -1,0 +1,9 @@
+/litlink
+/litlink.exe
+/.litlink/
+/.litlink-cache/
+/target/
+/dist/
+/docs/_site/
+*.tmp
+.DS_Store

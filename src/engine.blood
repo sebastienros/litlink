@@ -1,0 +1,224 @@
+namespace litlink
+
+/// Aggregated metrics across a sync pass, watch session, or wrapped command run.
+@derive(Eq)
+pub struct DedupStats {
+    pub scanned: u64 = 0
+    pub skipped_internal: u64 = 0
+    pub skipped_kind: u64 = 0
+    pub skipped_small: u64 = 0
+    pub skipped_tracked: u64 = 0
+    pub skipped_excluded: u64 = 0
+    pub skipped_not_included: u64 = 0
+    pub already_deduped: u64 = 0
+    pub cached_new: u64 = 0
+    pub deduplicated: u64 = 0
+    pub bytes_cached_new: u64 = 0
+    pub bytes_saved: u64 = 0
+    pub retries: u64 = 0
+    pub deferred_busy: u64 = 0
+    pub toctou_aborts: u64 = 0
+    pub errors: u64 = 0
+}
+
+pub fn DedupStats.add(mut a: DedupStats, b: DedupStats) {
+    a.scanned += b.scanned
+    a.skipped_internal += b.skipped_internal
+    a.skipped_kind += b.skipped_kind
+    a.skipped_small += b.skipped_small
+    a.skipped_tracked += b.skipped_tracked
+    a.skipped_excluded += b.skipped_excluded
+    a.skipped_not_included += b.skipped_not_included
+    a.already_deduped += b.already_deduped
+    a.cached_new += b.cached_new
+    a.deduplicated += b.deduplicated
+    a.bytes_cached_new += b.bytes_cached_new
+    a.bytes_saved += b.bytes_saved
+    a.retries += b.retries
+    a.deferred_busy += b.deferred_busy
+    a.toctou_aborts += b.toctou_aborts
+    a.errors += b.errors
+}
+
+/// Computes bounded exponential backoff in milliseconds for attempt 0, 1, 2, 3...
+/// Schedule: 100 ms -> 300 ms -> 900 ms -> 2500 ms.
+pub fn retry_backoff_ms(attempt: u64) -> u64 {
+    match attempt {
+        0 => 100,
+        1 => 300,
+        2 => 900,
+        _ => 2_500,
+    }
+}
+
+/// Action returned by `WorktreeEngine.process_candidate` so sync/watch callers know whether to retry.
+@derive(Copy, Eq)
+pub enum ProcessDisposition {
+    Done
+    RetryBusy
+    RetryModified
+}
+
+/// Manages deduplication state for one worktree attached to a cache.
+pub struct WorktreeEngine {
+    pub repo: RepoContext
+    pub cfg: Config
+    pub effective_mode: LinkMode
+    pub filter: FileFilter
+    pub index: StateIndex
+    pub stats: DedupStats
+    pub seq: u64
+    pub dry_run: bool
+}
+
+pub fn WorktreeEngine.open(
+    repo: RepoContext,
+    cfg: Config,
+    dry_run: bool,
+) -> WorktreeEngine needs { std.sys.Fs, Platform } fails { std.sys.IoError } {
+    if !dry_run {
+        cas_init(cfg.cache_dir.clone(), cfg.clone())?
+        cas_register_worktree(cfg.cache_dir.clone(), repo.worktree_id.clone(), repo.worktree_root.clone())?
+    }
+    let effective = resolve_effective_mode(cfg.mode, cfg.cache_dir.clone(), repo.worktree_root.clone())
+    let filter = FileFilter.new(repo.clone(), cfg.clone())
+    let idx_path = cas_state_index_path(cfg.cache_dir.clone(), repo.worktree_id.clone())
+    let index = StateIndex.load(idx_path)
+    WorktreeEngine {
+        repo: repo.clone(),
+        cfg: cfg.clone(),
+        effective_mode: effective,
+        filter: filter,
+        index: index,
+        stats: DedupStats {},
+        seq: 0,
+        dry_run: dry_run,
+    }
+}
+
+/// Flushes the worktree's `StateIndex` to disk if modified (no-op in dry-run mode).
+pub fn WorktreeEngine.flush(mut eng: WorktreeEngine) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !eng.dry_run {
+        eng.index.save()?
+    }
+}
+
+/// Processes a single absolute path inside this worktree.
+pub fn WorktreeEngine.process_path(
+    mut eng: WorktreeEngine,
+    abs_path: str,
+) -> ProcessDisposition needs { std.sys.Fs, Platform } {
+    let .Some(rel_path) = relative_to_root(eng.repo.worktree_root, abs_path.clone()) else {
+        return .Done
+    }
+
+    // Fast path: internal paths never even need lstat
+    if eng.filter.is_internal_path(abs_path.clone(), rel_path.clone()) {
+        eng.stats.skipped_internal += 1
+        return .Done
+    }
+
+    let st_res: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.lstat(abs_path.clone())
+    let st = match st_res {
+        .Ok(s) => s,
+        .Err(e) => {
+            if e.kind is .NotFound {
+                eng.index.remove(rel_path)
+                return .Done
+            }
+            if is_transient_busy_error(e) {
+                return .RetryBusy
+            }
+            eng.stats.errors += 1
+            return .Done
+        }
+    }
+
+    eng.stats.scanned += 1
+    let dec = eng.filter.should_dedup(abs_path.clone(), rel_path.clone(), st.kind, st.len)
+    match dec {
+        .Include => (),
+        .SkipInternal => { eng.stats.skipped_internal += 1; return .Done }
+        .SkipKind => { eng.stats.skipped_kind += 1; return .Done }
+        .SkipSmall => { eng.stats.skipped_small += 1; return .Done }
+        .SkipTracked => { eng.stats.skipped_tracked += 1; return .Done }
+        .SkipExcluded => { eng.stats.skipped_excluded += 1; return .Done }
+        .SkipNotIncluded => { eng.stats.skipped_not_included += 1; return .Done }
+    }
+
+    // Fast O(1) skip before calling linker if unchanged in StateIndex
+    if eng.index.match_stat(rel_path.clone(), st) is .Some(h) {
+        let bpath = cas_blob_path(eng.cfg.cache_dir.clone(), h)
+        let ok = std.sys.Fs.exists(bpath) catch { std.sys.IoError { .. } => false }
+        if ok {
+            eng.stats.already_deduped += 1
+            return .Done
+        }
+    }
+
+    let outcome = dedup_single_file(
+        abs_path,
+        rel_path,
+        eng.cfg.cache_dir.clone(),
+        eng.effective_mode,
+        mut eng.index,
+        mut eng.seq,
+        eng.dry_run,
+    )
+    match outcome {
+        .AlreadyDeduped => {
+            eng.stats.already_deduped += 1
+            .Done
+        }
+        .CachedInPlace { bytes, .. } => {
+            eng.stats.cached_new += 1
+            eng.stats.bytes_cached_new += bytes
+            .Done
+        }
+        .Deduplicated { bytes_saved, .. } => {
+            eng.stats.deduplicated += 1
+            eng.stats.bytes_saved += bytes_saved
+            .Done
+        }
+        .ModifiedDuringHash => {
+            eng.stats.toctou_aborts += 1
+            .RetryModified
+        }
+        .TransientBusy { .. } => .RetryBusy,
+        .SkippedGone => .Done,
+        .SkippedNotRegular => {
+            eng.stats.skipped_kind += 1
+            .Done
+        }
+        .Failed { .. } => {
+            eng.stats.errors += 1
+            .Done
+        }
+    }
+}
+
+/// Processes a single path with bounded exponential backoff retries (used by `sync` post-pass).
+pub fn WorktreeEngine.process_with_retries(
+    mut eng: WorktreeEngine,
+    abs_path: str,
+) needs { std.sys.Fs, std.sys.Clock, Platform } {
+    let attempt: u64 = 0
+    loop {
+        let disp = eng.process_path(abs_path)
+        match disp {
+            .Done => break,
+            .RetryBusy | .RetryModified => {
+                if attempt >= eng.cfg.max_retries {
+                    if disp is .RetryBusy {
+                        eng.stats.deferred_busy += 1
+                    }
+                    break
+                }
+                eng.stats.retries += 1
+                let delay = retry_backoff_ms(attempt)
+                std.sys.Clock.sleep(std.time.millis(delay.to_i64()))
+                attempt += 1
+            }
+        }
+    }
+}

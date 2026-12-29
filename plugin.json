@@ -1,0 +1,18 @@
+{
+  "name": "litlink",
+  "displayName": "litlink",
+  "description": "Deduplicate Git worktree build outputs (dotnet build, APFS CoW clones, FSEvents watcher) with the litlink CLI — teaches agents how to acquire, configure, run, and verify litlink caches.",
+  "version": "0.1.0",
+  "author": {
+    "name": "Sebastien Ros",
+    "url": "https://github.com/sebastienros"
+  },
+  "homepage": "https://sebastienros.github.io/litlink/",
+  "repository": "https://github.com/sebastienros/litlink",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Set up litlink in this repo and deduplicate all Git worktrees",
+    "Start the litlink background watcher daemon and run dotnet build",
+    "Check litlink disk savings, verify blob integrity, and garbage-collect old worktrees"
+  ]
+}

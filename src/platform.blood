@@ -1,0 +1,272 @@
+namespace litlink
+
+/// Target-guarded POSIX/macOS bindings not directly wrapped in `std.sys.Fs`.
+/// Windows compiles cleanly with zero external C symbols.
+pub shareable extern service PosixSys {
+    @target(os = "macos")
+    fn chmod_macos(path: std.ffi.CStr, mode: u32) -> i32 fails { std.os.Errno } = "chmod"
+    @target(os = "linux")
+    fn chmod_linux(path: std.ffi.CStr, mode: u32) -> i32 fails { std.os.Errno } = "chmod"
+    @target(os = "macos")
+    fn litlink_phys_offset(fd: i32, mut out_offset: u64) -> i32 fails { std.os.Errno } = "litlink_phys_offset"
+}
+
+/// Platform filesystem & process helpers abstracted as a Blood service so unit tests can
+/// provide `Platform.Virtual` alongside `std.sys.MemFs` with zero OS side effects.
+pub shareable service Platform default Platform.Live {
+    /// Clones `src_fd` to `dst_path` using OS Copy-on-Write (`fclonefileat` on macOS, `FICLONE` on Linux).
+    /// Returns `true` if cloned CoW, `false` if unsupported on this filesystem/target.
+    fn clone_fd_to_path(src_fd: std.os.Fd, dst_path: str) -> bool fails { std.sys.IoError }
+    /// Sets POSIX permission bits (`0o7777` mask) on `path` (no-op on Windows).
+    fn set_mode(path: str, mode: u32) fails { std.sys.IoError }
+    /// Returns the current process ID.
+    fn current_pid() -> u32
+    /// Checks whether a process with `pid` is still alive.
+    fn process_alive(pid: u32) -> bool
+    /// Terminates `pid` cleanly (`SIGTERM` on POSIX, `TerminateProcess` on Windows).
+    /// Returns `true` if signaled, `false` if no such process.
+    fn terminate_pid(pid: u32) -> bool fails { std.sys.IoError }
+    /// On macOS APFS, queries the physical device byte offset of byte 0 of `fd` via `F_LOG2PHYS`.
+    /// Two CoW-cloned files sharing data extents report the exact same physical offset.
+    fn physical_offset(fd: std.os.Fd) -> Option<u64>
+    /// Whether this platform provider supports real host OS clones.
+    fn supports_clone_probe() -> bool
+}
+
+priv fn errno_to_io(code: i32, path: str) -> std.sys.IoError {
+    let kind: std.sys.IoKind = if code == std.os.ENOENT {
+        .NotFound
+    } else if code == std.os.EACCES {
+        .Denied
+    } else if code == std.os.EPERM {
+        .NotPermitted
+    } else if code == std.os.EEXIST {
+        .Exists
+    } else if code == std.os.EAGAIN {
+        .WouldBlock
+    } else if code == std.os.EISDIR {
+        .IsDir
+    } else if code == std.os.ENOTDIR {
+        .NotDir
+    } else {
+        .Other { code: code }
+    }
+    std.sys.IoError { kind: kind, path: path.clone() }
+}
+
+pub layer Platform.Live: Platform needs { std.sys.Fs, std.sys.Process, std.os.Libc, PosixSys } {
+    fn clone_fd_to_path(src_fd: std.os.Fd, dst_path: str) -> bool fails { std.sys.IoError } {
+        if !(std.sys.Fs.native_fd(src_fd) is .Some(_)) {
+            return false
+        }
+        std.os.clone_file_fd_to_path(src_fd, dst_path) catch {
+            std.os.Errno { code } => {
+                if std.os.clone_unsupported(code) || code == std.os.EXDEV {
+                    return false
+                }
+                fail errno_to_io(code, dst_path)
+            }
+        }
+    }
+
+    fn set_mode(path: str, mode: u32) fails { std.sys.IoError } {
+        let masked = mode & 0o7777u32
+        match std.os.target() {
+            .MacOs => {
+                provide { std.mem.Arena } {
+                    let cpath = std.ffi.CStr.from_str(path) catch {
+                        std.Malformed { .. } => fail std.sys.IoError { kind: .Invalid, path: path.clone() },
+                    }
+                    let _ = PosixSys.chmod_macos(cpath, masked) catch {
+                        std.os.Errno { code } => fail errno_to_io(code, path),
+                    }
+                }
+            }
+            .Linux => {
+                provide { std.mem.Arena } {
+                    let cpath = std.ffi.CStr.from_str(path) catch {
+                        std.Malformed { .. } => fail std.sys.IoError { kind: .Invalid, path: path.clone() },
+                    }
+                    let _ = PosixSys.chmod_linux(cpath, masked) catch {
+                        std.os.Errno { code } => fail errno_to_io(code, path),
+                    }
+                }
+            }
+            _ => (),
+        }
+    }
+
+    fn current_pid() -> u32 {
+        std.sys.Process.pid()
+    }
+
+    fn process_alive(pid: u32) -> bool {
+        if pid == 0 {
+            return false
+        }
+        try {
+            std.sys.Process.kill(pid.to_u64(), 0i32)?
+            true
+        } catch {
+            std.os.Errno { code } => code == std.os.EPERM,
+        }
+    }
+
+    fn terminate_pid(pid: u32) -> bool fails { std.sys.IoError } {
+        if pid == 0 {
+            return false
+        }
+        try {
+            std.sys.Process.kill(pid.to_u64(), 15i32)?
+            true
+        } catch {
+            std.os.Errno { code } => {
+                if code == std.os.ESRCH {
+                    return false
+                }
+                fail errno_to_io(code, "pid:$pid")
+            }
+        }
+    }
+
+    fn physical_offset(fd: std.os.Fd) -> Option<u64> {
+        if !(std.sys.Fs.native_fd(fd) is .Some(_)) {
+            return .None
+        }
+        match std.os.target() {
+            .MacOs => {
+                let raw = std.os.Fd.borrow(fd).raw_fd()
+                let off: u64 = 0
+                let ok = try {
+                    let _ = PosixSys.litlink_phys_offset(raw, mut off)?
+                    true
+                } catch {
+                    std.os.Errno { .. } => false,
+                }
+                if ok { .Some(off) } else { .None }
+            }
+            _ => .None,
+        }
+    }
+
+    fn supports_clone_probe() -> bool {
+        match std.os.target() {
+            .MacOs | .Linux => true,
+            _ => false,
+        }
+    }
+}
+
+/// Pure in-memory Platform layer for deterministic unit tests under `std.sys.MemFs`.
+pub layer Platform.Virtual: Platform {
+    fn clone_fd_to_path(_src_fd: std.os.Fd, _dst_path: str) -> bool fails { std.sys.IoError } {
+        false
+    }
+
+    fn set_mode(_path: str, _mode: u32) fails { std.sys.IoError } {}
+
+    fn current_pid() -> u32 {
+        4242u32
+    }
+
+    fn process_alive(_pid: u32) -> bool {
+        false
+    }
+
+    fn terminate_pid(_pid: u32) -> bool fails { std.sys.IoError } {
+        false
+    }
+
+    fn physical_offset(_fd: std.os.Fd) -> Option<u64> {
+        .None
+    }
+
+    fn supports_clone_probe() -> bool {
+        false
+    }
+}
+
+/// Identifies transient contention / lock / Defender inspection errors that merit retry + backoff.
+pub fn is_transient_busy_error(err: std.sys.IoError) -> bool {
+    match err.kind {
+        .Denied | .NotPermitted | .WouldBlock => true,
+        .Other { code } => {
+            // POSIX EBUSY (16 on macOS/Linux), EAGAIN, ETXTBSY (26), Windows ERROR_SHARING_VIOLATION (32) / ERROR_LOCK_VIOLATION (33)
+            code == std.os.EBUSY
+                || code == std.os.EAGAIN
+                || code == 26i32
+                || code == 32i32
+                || code == 33i32
+        }
+        _ => false,
+    }
+}
+
+/// Probes whether CoW cloning (`fclonefileat` / `FICLONE`) works between `cache_dir` and `worktree_dir`.
+pub fn probe_clone_support(cache_dir: str, worktree_dir: str) -> bool needs { std.sys.Fs, Platform } {
+    if !Platform.supports_clone_probe() {
+        return false
+    }
+    let pid = Platform.current_pid()
+    let tmp_dir = std.path.join(cache_dir, "tmp")
+    let _ = std.sys.Fs.make_dir_all(tmp_dir) catch {
+        std.sys.IoError { .. } => return false,
+    }
+    let src_path = std.path.join(tmp_dir, ".litlink.probe.src.$pid")
+    let dst_path = std.path.join(worktree_dir, ".litlink.probe.dst.$pid")
+
+    let _ = remove_quiet(src_path)
+    let _ = remove_quiet(dst_path)
+    defer {
+        let _ = remove_quiet(src_path)
+        let _ = remove_quiet(dst_path)
+    }
+
+    let ok_write = try {
+        std.sys.Fs.write_atomic(src_path, std.bytes.of_str("litlink-probe"))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !ok_write {
+        return false
+    }
+
+    let fd_opt: Option<std.os.Fd> = try {
+        .Some(std.sys.Fs.open(src_path, .ReadNonBlockNoFollow)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(fd) = fd_opt else { return false }
+    defer std.sys.Fs.close_quiet(move fd)
+
+    Platform.clone_fd_to_path(fd, dst_path) catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// Resolves `LinkMode.Auto` into a concrete linking strategy for `(cache_dir, worktree_dir)`.
+pub fn resolve_effective_mode(
+    requested: LinkMode,
+    cache_dir: str,
+    worktree_dir: str,
+) -> LinkMode needs { std.sys.Fs, Platform } {
+    if !(requested is .Auto) {
+        return requested
+    }
+    if probe_clone_support(cache_dir, worktree_dir) {
+        return .Clone
+    }
+    // Check if cache_dir and worktree_dir are on the same filesystem device for hardlink fallback.
+    let c_stat = std.sys.Fs.lstat(cache_dir) catch {
+        std.sys.IoError { .. } => return .Symlink,
+    }
+    let w_stat = std.sys.Fs.lstat(worktree_dir) catch {
+        std.sys.IoError { .. } => return .Symlink,
+    }
+    if c_stat.dev != 0 && c_stat.dev == w_stat.dev {
+        .Hardlink
+    } else {
+        .Symlink
+    }
+}

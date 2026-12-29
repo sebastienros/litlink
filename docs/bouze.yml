@@ -1,0 +1,101 @@
+# The documentation site of litlink, built with Bouze (https://github.com/sebastienros/bouze).
+#
+#   bouze serve -s docs        http://localhost:8080/litlink/
+#   bouze -s docs              writes docs/_site; GitHub Pages deploys docs/_site/litlink
+
+site:
+  url: https://sebastienros.github.io
+  output: _site
+
+markdown:
+  extensions: [pipetables, footnotes, tasklists, definitionlists, attributes, autolinks, alerts, customcontainers]
+  aside:
+    kinds: [note, tip, caution, danger]
+  tabs:
+    output: litlink/assets/tabs
+  mermaid: true
+
+steps:
+  site-data:
+    inputs: "_data/**/*.{yml,yaml,json}"
+    uses: data
+    with:
+      scope: site
+  folder-data:
+    inputs: "_content/**/*.{yml,yaml,json}"
+    uses: data
+    with:
+      scope: folder
+      root: _content
+  pages:
+    inputs: ["_content/**", "!_content/**/*.{yml,yaml,json}"]
+    needs: [site-data, folder-data]
+    uses: frontmatter
+    with:
+      require: [title]
+  git:
+    needs: pages
+    uses: git
+    with:
+      ignore-authors: ["*[bot]"]
+  permalink:
+    needs: git
+    uses: permalink
+    with:
+      root: _content
+  collections:
+    needs: permalink
+    uses: collect
+  render:
+    needs: [permalink, collections]
+    uses: liquid
+  check-markdown:
+    needs: render
+    uses: check-markdown
+  markdown:
+    needs: check-markdown
+    uses: markdown
+  headings:
+    needs: markdown
+    uses: headings
+    match: ["**/*.html", "!litlink/index.html"]
+    with:
+      anchors: true
+      levels: [2, 3]
+  check-code:
+    needs: headings
+    uses: check-code
+  highlight:
+    needs: check-code
+    uses: highlight
+    with:
+      themes: [_themes/blood-dark.json, _themes/blood-light.json]
+      markers:
+        mark: ["#e11d3228", "#b50e201a"]
+        ins: ["#2ea04328", "#1f883d1c"]
+        del: ["#ff3b4e30", "#cf222e22"]
+      stylesheet: litlink/assets/code.css
+  layout:
+    needs: highlight
+    uses: layout
+  links:
+    needs: layout
+    uses: links
+  check-links:
+    needs: links
+    uses: check-links
+  search:
+    needs: links
+    uses: minisearch
+    with:
+      output: litlink/search
+      skip: ["litlink/index.html", "litlink/404.html"]
+  sitemap:
+    needs: links
+    uses: sitemap
+    with:
+      output: litlink/sitemap.xml
+      robots: false
+  write:
+    needs: [links, search, sitemap]
+    uses: write

@@ -1,0 +1,38 @@
+namespace litlink
+
+test "filter skips internal, small, tracked, excluded, and accepts large build outputs" {
+    provide { std.sys.MemFs } {
+        let repo = RepoContext {
+            is_git: false,
+            is_bare: false,
+            worktree_root: "/ws/wt1",
+            main_root: "/ws/main",
+            git_dir: "",
+            common_dir: "",
+            worktree_id: "0123456789abcdef",
+        }
+        let cfg = Config.default()
+        cfg.cache_dir = "/ws/wt1/.litlink"
+        cfg.min_size = 32_768
+        cfg.skip_tracked = true
+        cfg.exclude = ["**/*.log"]
+
+        let f = FileFilter.new(repo, cfg)
+        let _ = f.tracked.insert("src/Program.cs")
+
+        assert f.should_dedup("/ws/wt1/.git/index", ".git/index", .File, 100_000) == .SkipInternal
+        assert f.should_dedup("/ws/wt1/.litlink/blobs/aa/bb", ".litlink/blobs/aa/bb", .File, 100_000) == .SkipInternal
+        assert f.should_dedup("/ws/wt1/bin/.litlink.tmp.1.2", "bin/.litlink.tmp.1.2", .File, 100_000) == .SkipInternal
+        assert f.should_dedup("/ws/wt1/bin/Debug", "bin/Debug", .Dir, 100_000) == .SkipKind
+        assert f.should_dedup("/ws/wt1/bin/small.dll", "bin/small.dll", .File, 4_096) == .SkipSmall
+        assert f.should_dedup("/ws/wt1/bin/build.log", "bin/build.log", .File, 100_000) == .SkipExcluded
+        assert f.should_dedup("/ws/wt1/src/Program.cs", "src/Program.cs", .File, 100_000) == .SkipTracked
+        assert f.should_dedup("/ws/wt1/bin/Debug/App.dll", "bin/Debug/App.dll", .File, 128_000) == .Include
+    }
+}
+
+test "relative_to_root extracts clean relative paths" {
+    assert relative_to_root("/repo/wt1", "/repo/wt1/bin/App.dll") == .Some("bin/App.dll")
+    assert relative_to_root("/repo/wt1/", "/repo/wt1/bin/App.dll") == .Some("bin/App.dll")
+    assert relative_to_root("/repo/wt1", "/repo/wt10/bin/App.dll") == .None
+}

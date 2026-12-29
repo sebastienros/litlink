@@ -1,0 +1,214 @@
+namespace litlink
+
+/// Decision produced by `FileFilter.should_dedup`.
+@derive(Copy, Eq, Show)
+pub enum FilterDecision {
+    Include
+    SkipInternal
+    SkipKind
+    SkipSmall
+    SkipTracked
+    SkipExcluded
+    SkipNotIncluded
+}
+
+/// Fast-path file eligibility filter for one worktree.
+pub struct FileFilter {
+    pub worktree_root: str
+    pub cache_dir: str
+    pub min_size: u64
+    pub skip_tracked: bool
+    pub include_globs: Vec<walk.Glob>
+    pub exclude_globs: Vec<walk.Glob>
+    pub tracked: Set<str>
+    pub git_dir: str
+    pub git_index_path: str
+    pub git_index_mtime_ns: i64
+    pub git_index_size: u64
+}
+
+/// Builds a `FileFilter` for a worktree, loading tracked paths from `.git/index` if `skip_tracked` is enabled.
+pub fn FileFilter.new(repo: RepoContext, cfg: Config) -> FileFilter needs { std.sys.Fs } {
+    let inc: Vec<walk.Glob> = []
+    for pat in cfg.include {
+        inc.push(walk.Glob.parse(pat))
+    }
+    let exc: Vec<walk.Glob> = []
+    for pat in cfg.exclude {
+        exc.push(walk.Glob.parse(pat))
+    }
+    let idx_path = if repo.is_git && !repo.git_dir.is_empty() {
+        std.path.join(repo.git_dir, "index")
+    } else {
+        ""
+    }
+    let f = FileFilter {
+        worktree_root: strip_trailing_slash(repo.worktree_root),
+        cache_dir: strip_trailing_slash(cfg.cache_dir),
+        min_size: cfg.min_size,
+        skip_tracked: cfg.skip_tracked,
+        include_globs: inc,
+        exclude_globs: exc,
+        tracked: Set.new(),
+        git_dir: repo.git_dir.clone(),
+        git_index_path: idx_path,
+        git_index_mtime_ns: -1,
+        git_index_size: 0,
+    }
+    if f.skip_tracked && !f.git_dir.is_empty() {
+        let _ = f.reload_tracked_if_changed()
+    }
+    f
+}
+
+/// Reloads tracked paths from `<git_dir>/index` only when the index file's `(mtime, size)` changed.
+pub fn FileFilter.reload_tracked_if_changed(mut f: FileFilter) -> bool needs { std.sys.Fs } {
+    if !f.skip_tracked || f.git_index_path.is_empty() || f.git_dir.is_empty() {
+        return false
+    }
+    let st = std.sys.Fs.lstat(f.git_index_path.clone()) catch {
+        std.sys.IoError { .. } => return false,
+    }
+    if st.modified.ns == f.git_index_mtime_ns && st.len == f.git_index_size {
+        return false
+    }
+    let opts = git.index.Options {
+        include_oids: false,
+    }
+    let ix_opt: Option<git.index.Index> = try {
+        .Some(git.index.read_with(f.git_dir.clone(), opts)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        git.index.Error.TooShort { .. }
+        | git.index.Error.BadMagic
+        | git.index.Error.UnsupportedVersion { .. }
+        | git.index.Error.Truncated { .. }
+        | git.index.Error.BadEntry { .. }
+        | git.index.Error.BadPath { .. }
+        | git.index.Error.BadExtension { .. }
+        | git.index.Error.BadChecksum { .. }
+        | git.index.Error.UnsupportedExtension { .. }
+        | git.index.Error.NotARepo
+        | git.index.Error.BadGitFile => .None,
+    }
+    let .Some(ix) = ix_opt else { return false }
+    let fresh: Set<str> = Set.new()
+    let slab = ix.path_slab()
+    for item in ix.list("", opts) {
+        let raw = item.path_in(slab)
+        let s = std.text.from_utf8_slice(raw) catch {
+            std.Malformed { .. } => continue,
+        }
+        let _ = fresh.insert(s)
+    }
+    f.tracked = fresh
+    f.git_index_mtime_ns = st.modified.ns
+    f.git_index_size = st.len
+    true
+}
+
+/// Computes forward-slash relative path inside `worktree_root`, or `.None` if outside.
+pub fn relative_to_root(root: str, abs_path: str) -> Option<str> {
+    let clean_root = strip_trailing_slash(root)
+    if abs_path == clean_root {
+        return .Some("")
+    }
+    if abs_path.len() <= clean_root.len() {
+        return .None
+    }
+    if !abs_path.starts_with(clean_root) {
+        return .None
+    }
+    let sep = abs_path.byte(clean_root.len())
+    if sep != '/' && sep != '\\' {
+        return .None
+    }
+    let raw = abs_path[clean_root.len() + 1..abs_path.len()].clone()
+    if raw.contains("\\") {
+        .Some(raw.replace("\\", "/"))
+    } else {
+        .Some(raw)
+    }
+}
+
+/// Extracts the leaf filename of a path.
+pub fn path_basename(path: str) -> str {
+    std.path.file_name_in(std.path.host_flavor(), path) catch {
+        std.NotFound => path.clone(),
+    }
+}
+
+/// Returns true if `abs_path` is inside or equal to `dir`.
+pub fn is_path_within(abs_path: str, dir: str) -> bool {
+    if dir.is_empty() {
+        return false
+    }
+    let clean_dir = strip_trailing_slash(dir)
+    if abs_path == clean_dir {
+        return true
+    }
+    abs_path.len() > clean_dir.len()
+        && abs_path.starts_with(clean_dir)
+        && (abs_path.byte(clean_dir.len()) == '/' || abs_path.byte(clean_dir.len()) == '\\')
+}
+
+/// Checks whether a path is internal to Git or litlink and must never be deduplicated.
+pub fn FileFilter.is_internal_path(f: FileFilter, abs_path: str, rel_path: str) -> bool {
+    if rel_path.is_empty() {
+        return true
+    }
+    if is_path_within(abs_path, f.cache_dir) {
+        return true
+    }
+    if rel_path == ".git" || rel_path.starts_with(".git/") || rel_path.contains("/.git/") || rel_path.ends_with("/.git") {
+        return true
+    }
+    if rel_path == ".litlink.toml" || rel_path.ends_with("/.litlink.toml") {
+        return true
+    }
+    let leaf = path_basename(rel_path)
+    if leaf.starts_with(".litlink.tmp.") || leaf.starts_with(".litlink.probe.") {
+        return true
+    }
+    false
+}
+
+/// Evaluates whether a file should be deduplicated, applying cheapest checks first.
+pub fn FileFilter.should_dedup(
+    f: FileFilter,
+    abs_path: str,
+    rel_path: str,
+    kind: std.sys.FileKind,
+    size: u64,
+) -> FilterDecision {
+    if f.is_internal_path(abs_path, rel_path) {
+        return .SkipInternal
+    }
+    if !(kind is .File) {
+        return .SkipKind
+    }
+    if size < f.min_size {
+        return .SkipSmall
+    }
+    for g in f.exclude_globs {
+        if g.matches(rel_path, .File) {
+            return .SkipExcluded
+        }
+    }
+    if !f.include_globs.is_empty() {
+        let matched = false
+        for g in f.include_globs {
+            if g.matches(rel_path, .File) {
+                matched = true
+                break
+            }
+        }
+        if !matched {
+            return .SkipNotIncluded
+        }
+    }
+    if f.skip_tracked && f.tracked.contains(rel_path) {
+        return .SkipTracked
+    }
+    .Include
+}

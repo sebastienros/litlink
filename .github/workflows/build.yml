@@ -1,0 +1,93 @@
+name: Build
+
+on:
+  push:
+    branches: [ main ]
+    paths-ignore:
+      - 'docs/**'
+      - 'README.md'
+  pull_request:
+    branches: [ main ]
+    paths-ignore:
+      - 'docs/**'
+      - 'README.md'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: build & test (${{ matrix.rid }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-24.04, rid: linux-x64 }
+          - { os: macos-latest, rid: osx-arm64 }
+          - { os: windows-latest, rid: win-x64 }
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install Blood
+        shell: bash
+        run: bash scripts/setup-blood.sh
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/blood
+            ~/Library/Caches/blood
+            ~/AppData/Local/blood/cache
+          key: blood-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('package.lock') }}
+          restore-keys: |
+            blood-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Fetch Blood packages
+        shell: bash
+        run: blood pkg fetch
+
+      - name: Check and test
+        shell: bash
+        run: |
+          blood check
+          blood test
+
+      - name: Build native binary and smoke test
+        shell: bash
+        env:
+          RID: ${{ matrix.rid }}
+        run: |
+          set -euo pipefail
+          case "$RID" in
+            win-*) BIN="litlink.exe" ;;
+            *)     BIN="litlink" ;;
+          esac
+          if [ "$RID" = "linux-x64" ]; then
+            export BLOOD_CPU=generic
+          fi
+          blood build litlink.main -o "./${BIN}"
+          if [ "$BIN" = "litlink" ]; then
+            chmod +x "./${BIN}"
+          fi
+          ls -lh "./${BIN}"
+          "./${BIN}" --version
+          "./${BIN}" help >/dev/null
+
+          SMOKE="$(mktemp -d)"
+          trap 'rm -rf "$SMOKE"' EXIT
+          mkdir -p "$SMOKE/wt1/bin" "$SMOKE/wt2/bin"
+          python3 -c "open('$SMOKE/wt1/bin/App.dll', 'wb').write(b'A' * 65536)"
+          python3 -c "open('$SMOKE/wt2/bin/App.dll', 'wb').write(b'A' * 65536)"
+          "./${BIN}" cache create "$SMOKE/cache" --min-size 16KB
+          "./${BIN}" sync "$SMOKE/wt1" "$SMOKE/wt2" --cache "$SMOKE/cache"
+          "./${BIN}" verify --cache "$SMOKE/cache"
+          "./${BIN}" stats --cache "$SMOKE/cache"

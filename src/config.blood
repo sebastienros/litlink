@@ -1,0 +1,377 @@
+namespace litlink
+
+/// Deduplication link strategy.
+@derive(Copy, Eq)
+pub enum LinkMode {
+    Auto
+    Clone
+    Hardlink
+    Symlink
+}
+
+impl std.Show for LinkMode {
+    fn show(m: LinkMode, mut out: str) {
+        out.push(m.as_str())
+    }
+}
+
+pub fn LinkMode.as_str(m: LinkMode) -> str {
+    match m {
+        .Auto => "auto",
+        .Clone => "clone",
+        .Hardlink => "hardlink",
+        .Symlink => "symlink",
+    }
+}
+
+pub fn LinkMode.parse(text: str) -> LinkMode fails { ConfigError } {
+    let lower = to_ascii_lower(text.trim())
+    match lower {
+        "auto" => .Auto,
+        "clone" | "reflink" | "cow" => .Clone,
+        "hardlink" | "hard" => .Hardlink,
+        "symlink" | "sym" => .Symlink,
+        _ => fail .InvalidMode { value: text.clone() },
+    }
+}
+
+@derive(Eq)
+pub enum ConfigError {
+    InvalidMode { value: str }
+    InvalidSize { value: str }
+    InvalidDuration { value: str }
+    BadToml { path: str, msg: str }
+    InvalidValue { key: str, msg: str }
+}
+
+impl std.Show for ConfigError {
+    fn show(e: ConfigError, mut out: str) {
+        match e {
+            .InvalidMode { value } => out.push("invalid link mode '$value' (expected: auto, clone, hardlink, symlink)"),
+            .InvalidSize { value } => out.push("invalid byte size '$value' (e.g. 32KB, 1MiB, 4096)"),
+            .InvalidDuration { value } => out.push("invalid duration '$value' (e.g. 300ms, 2s, 7d)"),
+            .BadToml { path, msg } => out.push("failed to parse TOML '$path': $msg"),
+            .InvalidValue { key, msg } => out.push("invalid config value for '$key': $msg"),
+        }
+    }
+}
+
+/// Resolved runtime configuration for litlink.
+pub struct Config {
+    pub cache_dir: str = ""
+    pub mode: LinkMode = .Auto
+    pub min_size: u64 = 32_768
+    pub skip_tracked: bool = true
+    pub settle_ms: u64 = 300
+    pub max_retries: u64 = 4
+    pub include: Vec<str> = []
+    pub exclude: Vec<str> = ["**/*.log", "**/*.tmp", "**/.DS_Store"]
+}
+
+pub fn Config.default() -> Config {
+    Config {}
+}
+
+pub fn to_ascii_lower(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let ch = s.byte(i)
+        if ch >= 'A' && ch <= 'Z' {
+            b.push_byte(ch + 32)
+        } else {
+            b.push_byte(ch)
+        }
+    }
+    b.to_str() ?? s.clone()
+}
+
+/// Parses human-readable byte sizes: "0", "32KB", "32KiB", "16k", "4MB", "1G", "4096B".
+pub fn parse_size(text: str) -> u64 fails { ConfigError } {
+    let t = text.trim()
+    if t.is_empty() {
+        fail .InvalidSize { value: text.clone() }
+    }
+    let split_at: u64 = 0
+    while split_at < t.len() {
+        let ch = t.byte(split_at)
+        if ch >= '0' && ch <= '9' {
+            split_at += 1
+        } else {
+            break
+        }
+    }
+    if split_at == 0 {
+        fail .InvalidSize { value: text.clone() }
+    }
+    let num_part = t[0..split_at].clone()
+    let unit_part = to_ascii_lower(t[split_at..t.len()].trim())
+    let base = std.num.parse_u64(num_part) catch {
+        std.Malformed { .. } => fail .InvalidSize { value: text.clone() },
+        std.Overflow { .. } => fail .InvalidSize { value: text.clone() },
+    }
+    let mult: u64 = match unit_part {
+        "" | "b" => 1,
+        "k" | "kb" | "kib" => 1_024,
+        "m" | "mb" | "mib" => 1_048_576,
+        "g" | "gb" | "gib" => 1_073_741_824,
+        _ => fail .InvalidSize { value: text.clone() },
+    }
+    if base > 0 && base > std.u64.MAX / mult {
+        fail .InvalidSize { value: text.clone() }
+    }
+    base * mult
+}
+
+/// Parses human-readable durations into milliseconds: "300ms", "300", "2s", "5m", "1h", "7d".
+pub fn parse_duration_ms(text: str) -> u64 fails { ConfigError } {
+    let t = text.trim()
+    if t.is_empty() {
+        fail .InvalidDuration { value: text.clone() }
+    }
+    let split_at: u64 = 0
+    while split_at < t.len() {
+        let ch = t.byte(split_at)
+        if ch >= '0' && ch <= '9' {
+            split_at += 1
+        } else {
+            break
+        }
+    }
+    if split_at == 0 {
+        fail .InvalidDuration { value: text.clone() }
+    }
+    let num_part = t[0..split_at].clone()
+    let unit_part = to_ascii_lower(t[split_at..t.len()].trim())
+    let base = std.num.parse_u64(num_part) catch {
+        std.Malformed { .. } => fail .InvalidDuration { value: text.clone() },
+        std.Overflow { .. } => fail .InvalidDuration { value: text.clone() },
+    }
+    let mult: u64 = match unit_part {
+        "" | "ms" => 1,
+        "s" | "sec" | "secs" => 1_000,
+        "m" | "min" | "mins" => 60_000,
+        "h" | "hr" | "hrs" => 3_600_000,
+        "d" | "day" | "days" => 86_400_000,
+        _ => fail .InvalidDuration { value: text.clone() },
+    }
+    if base > 0 && base > std.u64.MAX / mult {
+        fail .InvalidDuration { value: text.clone() }
+    }
+    base * mult
+}
+
+/// Formats byte count cleanly for CLI output (e.g. "42 B", "32.0 KiB", "14.2 MiB", "1.50 GiB").
+pub fn format_bytes(n: u64) -> str {
+    if n < 1_024 {
+        return "$n B"
+    }
+    if n < 1_048_576 {
+        let whole = n / 1_024
+        let tenths = ((n % 1_024) * 10) / 1_024
+        return "$whole.$tenths KiB"
+    }
+    if n < 1_073_741_824 {
+        let whole = n / 1_048_576
+        let tenths = ((n % 1_048_576) * 10) / 1_048_576
+        return "$whole.$tenths MiB"
+    }
+    let whole = n / 1_073_741_824
+    let hundredths = ((n % 1_073_741_824) * 100) / 1_073_741_824
+    let pad = if hundredths < 10 { "0" } else { "" }
+    "$whole.$pad$hundredths GiB"
+}
+
+priv fn extract_string_array(val: toml.Value, key: str) -> Vec<str> fails { ConfigError } {
+    let out: Vec<str> = []
+    match val {
+        .Array(items) => {
+            for item in items {
+                match item {
+                    .Str(s) => out.push(s.clone()),
+                    _ => fail .InvalidValue { key: key.clone(), msg: "array items must be strings" },
+                }
+            }
+        }
+        _ => fail .InvalidValue { key: key.clone(), msg: "expected an array of strings" },
+    }
+    out
+}
+
+/// Applies fields present in a TOML document on top of `cfg`.
+pub fn apply_toml_text(path: str, text: str, mut cfg: Config) fails { ConfigError } {
+    let doc = toml.parse(text) catch {
+        toml.Error { msg, .. } => fail .BadToml { path: path.clone(), msg: msg.clone() },
+    }
+    if doc.get_str("cache_dir") is .Some(cd) {
+        if !cd.trim().is_empty() {
+            cfg.cache_dir = cd.trim()
+        }
+    }
+    if doc.get_str("mode") is .Some(m) {
+        cfg.mode = LinkMode.parse(m)?
+    }
+    if doc.get("min_size") is .Some(v) {
+        match v {
+            .Str(s) => cfg.min_size = parse_size(s)?,
+            .Int(n) => {
+                if n < 0 {
+                    fail .InvalidValue { key: "min_size", msg: "must be non-negative" }
+                }
+                cfg.min_size = n.to_u64()
+            }
+            _ => fail .InvalidValue { key: "min_size", msg: "expected size string or integer" },
+        }
+    }
+    if doc.get_bool("skip_tracked") is .Some(st) {
+        cfg.skip_tracked = st
+    }
+    if doc.get("settle_ms") is .Some(v) {
+        match v {
+            .Int(n) => {
+                if n < 0 {
+                    fail .InvalidValue { key: "settle_ms", msg: "must be non-negative" }
+                }
+                cfg.settle_ms = n.to_u64()
+            }
+            .Str(s) => cfg.settle_ms = parse_duration_ms(s)?,
+            _ => fail .InvalidValue { key: "settle_ms", msg: "expected integer ms or duration string" },
+        }
+    }
+    if doc.get_int("max_retries") is .Some(n) {
+        if n < 0 {
+            fail .InvalidValue { key: "max_retries", msg: "must be non-negative" }
+        }
+        cfg.max_retries = n.to_u64()
+    }
+    if doc.get("include") is .Some(v) {
+        cfg.include = extract_string_array(v, "include")?
+    }
+    if doc.get("exclude") is .Some(v) {
+        cfg.exclude = extract_string_array(v, "exclude")?
+    }
+}
+
+/// Loads a TOML config file if it exists; silently skips if missing.
+pub fn load_config_file_if_exists(path: str, mut cfg: Config) -> bool needs { std.sys.Fs } fails { ConfigError, std.sys.IoError } {
+    if !std.sys.Fs.exists(path)? {
+        return false
+    }
+    let text = std.sys.Fs.read_text(path) catch {
+        std.Malformed { .. } => fail .BadToml { path: path.clone(), msg: "invalid UTF-8" },
+        _ => ?,
+    }
+    apply_toml_text(path, text, mut cfg)?
+    true
+}
+
+/// Renders a Config to clean TOML for `.litlink.toml` or `<cache>/config.toml`.
+pub fn render_config_toml(cfg: Config) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("# litlink configuration\n")
+    out.push_str("version = 1\n")
+    if !cfg.cache_dir.is_empty() {
+        out.push_str("cache_dir = ")
+        toml.write_toml_basic_str(mut out, cfg.cache_dir)
+        out.push_str("\n")
+    }
+    out.push_str("mode = \"")
+    out.push_str(cfg.mode.as_str())
+    out.push_str("\"\n")
+    out.push_str("min_size = ")
+    out.push_u64(cfg.min_size)
+    out.push_str("\n")
+    out.push_str("skip_tracked = ")
+    out.push_str(if cfg.skip_tracked { "true" } else { "false" })
+    out.push_str("\n")
+    out.push_str("settle_ms = ")
+    out.push_u64(cfg.settle_ms)
+    out.push_str("\n")
+    out.push_str("max_retries = ")
+    out.push_u64(cfg.max_retries)
+    out.push_str("\n")
+    out.push_str("include = [")
+    for i in 0..cfg.include.len() {
+        if i > 0 { out.push_str(", ") }
+        toml.write_toml_basic_str(mut out, cfg.include[i])
+    }
+    out.push_str("]\n")
+    out.push_str("exclude = [")
+    for i in 0..cfg.exclude.len() {
+        if i > 0 { out.push_str(", ") }
+        toml.write_toml_basic_str(mut out, cfg.exclude[i])
+    }
+    out.push_str("]\n")
+    out.to_str() ?? ""
+}
+
+/// Returns a path without any trailing `/` or `\` (preserving `"/"` and Windows drive roots like `C:\`).
+pub fn strip_trailing_slash(path: str) -> str {
+    let end = path.len()
+    while end > 1 {
+        let ch = path.byte(end - 1)
+        if ch != '/' && ch != '\\' {
+            break
+        }
+        // Preserve Windows drive root `C:\` or `C:/`
+        if end == 3 && path.byte(1) == ':' {
+            break
+        }
+        end -= 1
+    }
+    if end == path.len() {
+        path.clone()
+    } else {
+        path[0..end].clone()
+    }
+}
+
+/// Checks if a path is absolute (POSIX `/` or Windows drive prefix).
+pub fn is_abs_path(path: str) -> bool {
+    if path.is_empty() {
+        return false
+    }
+    if path.byte(0) == '/' {
+        return true
+    }
+    path.len() >= 3 && path.byte(1) == ':' && (path.byte(2) == '/' || path.byte(2) == '\\')
+}
+
+/// Resolves a potentially relative path against `base_dir`, then canonicalizes existing ancestor.
+pub fn resolve_path_against(base_dir: str, raw: str) -> str needs { std.sys.Fs } {
+    let joined = if is_abs_path(raw) {
+        std.path.normalize(raw)
+    } else {
+        std.path.normalize(std.path.join(base_dir, raw))
+    }
+    let resolved = std.sys.Fs.resolve(joined.clone()) catch {
+        std.sys.IoError { .. } => {
+            // If target doesn't exist yet, resolve its parent so /tmp -> /private/tmp matches on macOS.
+            let parent = std.path.parent(joined.clone()) catch {
+                NotFound => return strip_trailing_slash(joined),
+            }
+            let rparent = std.sys.Fs.resolve(parent.clone()) catch {
+                std.sys.IoError { .. } => return strip_trailing_slash(joined),
+            }
+            let leaf = joined[parent.len()..joined.len()].clone()
+            let clean_leaf = if !leaf.is_empty() && (leaf.byte(0) == '/' || leaf.byte(0) == '\\') {
+                leaf[1..leaf.len()].clone()
+            } else {
+                leaf
+            }
+            std.path.join(rparent, clean_leaf)
+        }
+    }
+    strip_trailing_slash(resolved)
+}
+
+/// Encodes a 32-byte digest into lowercase 64-character hex string.
+pub fn hex_encode(bytes: [u8]) -> str {
+    let hex_digits = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(bytes.len() * 2)
+    for i in 0..bytes.len() {
+        let b = bytes[i].to_u64()
+        out.push_byte(hex_digits.byte((b >> 4) & 0x0f))
+        out.push_byte(hex_digits.byte(b & 0x0f))
+    }
+    out.to_str() ?? ""
+}

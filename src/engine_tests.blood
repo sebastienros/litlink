@@ -1,0 +1,97 @@
+namespace litlink
+
+test "sync_worktree deduplicates large build artifacts across two worktrees and skips small files" {
+    provide { std.sys.MemFs, Platform.Virtual, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("/wt1/bin/Debug")?
+        std.sys.Fs.make_dir_all("/wt2/bin/Debug")?
+
+        let big = std.bytes.Bytes.with_capacity(40_000)
+        for i in 0..40_000u64 {
+            big.push_byte(((i * 13 + 7) & 0xff).to_u8())
+        }
+        let big_vec = std.bytes.Bytes.into_vec(big)
+        let small_vec = std.bytes.of_str("tiny-file-ignored")
+
+        std.sys.Fs.write("/wt1/bin/Debug/Core.dll", big_vec.clone())?
+        std.sys.Fs.write("/wt1/bin/Debug/small.txt", small_vec.clone())?
+        std.sys.Fs.write("/wt2/bin/Debug/Core.dll", big_vec.clone())?
+        std.sys.Fs.write("/wt2/bin/Debug/small.txt", small_vec.clone())?
+
+        let cfg = Config.default()
+        cfg.cache_dir = "/cache"
+        cfg.mode = .Symlink
+        cfg.min_size = 32_768
+
+        let repo1 = RepoContext {
+            is_git: false,
+            is_bare: false,
+            worktree_root: "/wt1",
+            main_root: "/wt1",
+            git_dir: "",
+            common_dir: "",
+            worktree_id: compute_worktree_id("/wt1"),
+        }
+        let repo2 = RepoContext {
+            is_git: false,
+            is_bare: false,
+            worktree_root: "/wt2",
+            main_root: "/wt1",
+            git_dir: "",
+            common_dir: "",
+            worktree_id: compute_worktree_id("/wt2"),
+        }
+
+        let eng1 = WorktreeEngine.open(repo1, cfg.clone(), false)?
+        let s1 = sync_worktree(mut eng1)?
+        assert s1.deduplicated == 1
+        assert s1.skipped_small == 1
+        assert s1.errors == 0
+
+        let eng2 = WorktreeEngine.open(repo2, cfg.clone(), false)?
+        let s2 = sync_worktree(mut eng2)?
+        assert s2.deduplicated == 1
+        assert s2.bytes_saved == 40_000
+        assert s2.skipped_small == 1
+
+        // Both worktrees now symlink to the exact same single CAS blob
+        let t1 = std.sys.Fs.read_link("/wt1/bin/Debug/Core.dll")?
+        let t2 = std.sys.Fs.read_link("/wt2/bin/Debug/Core.dll")?
+        assert t1 == t2
+
+        let inv = cas_inventory("/cache")
+        assert inv.blob_count == 1
+        assert inv.physical_bytes == 40_000
+
+        // Small files stayed regular files
+        assert std.sys.Fs.lstat("/wt1/bin/Debug/small.txt")?.kind is .File
+        assert std.sys.Fs.lstat("/wt2/bin/Debug/small.txt")?.kind is .File
+    }
+}
+
+test "sync_worktree dry-run makes zero mutations" {
+    provide { std.sys.MemFs, Platform.Virtual, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("/wt1/bin")?
+        let big = std.bytes.Bytes.with_capacity(40_000)
+        for i in 0..40_000u64 { big.push_byte((i & 0xff).to_u8()) }
+        std.sys.Fs.write("/wt1/bin/App.dll", std.bytes.Bytes.into_vec(big))?
+
+        let cfg = Config.default()
+        cfg.cache_dir = "/cache-dry"
+        cfg.mode = .Symlink
+        cfg.min_size = 32_768
+        let repo1 = RepoContext {
+            is_git: false,
+            is_bare: false,
+            worktree_root: "/wt1",
+            main_root: "/wt1",
+            git_dir: "",
+            common_dir: "",
+            worktree_id: compute_worktree_id("/wt1"),
+        }
+        let eng = WorktreeEngine.open(repo1, cfg, true)?
+        let s = sync_worktree(mut eng)?
+        assert s.cached_new == 1
+        assert !std.sys.Fs.exists("/cache-dry/blobs")?
+        assert std.sys.Fs.lstat("/wt1/bin/App.dll")?.kind is .File
+    }
+}

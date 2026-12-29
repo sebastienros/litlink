@@ -1,0 +1,60 @@
+namespace litlink
+
+test "parse_size handles bytes, KB, MB, GB" {
+    assert parse_size("0")? == 0
+    assert parse_size("512B")? == 512
+    assert parse_size("32KB")? == 32_768
+    assert parse_size("32KiB")? == 32_768
+    assert parse_size("16k")? == 16_384
+    assert parse_size("2MB")? == 2_097_152
+    assert parse_size("1G")? == 1_073_741_824
+}
+
+test "parse_duration_ms handles units" {
+    assert parse_duration_ms("300")? == 300
+    assert parse_duration_ms("300ms")? == 300
+    assert parse_duration_ms("2s")? == 2_000
+    assert parse_duration_ms("5m")? == 300_000
+    assert parse_duration_ms("1d")? == 86_400_000
+}
+
+test "format_bytes formats cleanly" {
+    assert format_bytes(0) == "0 B"
+    assert format_bytes(512) == "512 B"
+    assert format_bytes(32_768) == "32.0 KiB"
+    assert format_bytes(1_572_864) == "1.5 MiB"
+}
+
+test "toml config roundtrip" {
+    let cfg = Config.default()
+    cfg.cache_dir = ".litlink-custom"
+    cfg.mode = .Hardlink
+    cfg.min_size = 65_536
+    cfg.skip_tracked = false
+    cfg.settle_ms = 500
+    cfg.include = ["**/bin/**", "**/obj/**"]
+    cfg.exclude = ["**/*.pdb"]
+
+    let rendered = render_config_toml(cfg)
+    let parsed = Config.default()
+    apply_toml_text("test.toml", rendered, mut parsed)?
+    assert parsed.cache_dir == ".litlink-custom"
+    assert parsed.mode == .Hardlink
+    assert parsed.min_size == 65_536
+    assert !parsed.skip_tracked
+    assert parsed.settle_ms == 500
+    assert parsed.include.len() == 2
+    assert parsed.exclude.len() == 1
+}
+
+test "ensure_local_git_exclude is idempotent under MemFs" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/repo/.git/info")?
+        let first = ensure_local_git_exclude("/repo/.git", "/.litlink/")?
+        assert first
+        let second = ensure_local_git_exclude("/repo/.git", "/.litlink/")?
+        assert !second
+        let content = std.sys.Fs.read_text("/repo/.git/info/exclude")?
+        assert content.contains("/.litlink/")
+    }
+}

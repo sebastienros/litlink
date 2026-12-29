@@ -1,0 +1,293 @@
+namespace litlink
+
+/// Stat identity captured for TOCTOU verification across hash & atomic swap.
+@derive(Copy, Eq)
+pub struct StatSnap {
+    pub dev: u64
+    pub ino: u64
+    pub ino_hi: u64
+    pub size: u64
+    pub mtime_ns: i64
+    pub ctime_ns: i64
+    pub mode: u16
+}
+
+pub fn StatSnap.from_stat(st: std.sys.Stat) -> StatSnap {
+    StatSnap {
+        dev: st.dev,
+        ino: st.inode,
+        ino_hi: st.inode_hi,
+        size: st.len,
+        mtime_ns: st.modified.ns,
+        ctime_ns: st.changed.ns,
+        mode: st.mode,
+    }
+}
+
+pub fn StatSnap.matches_stat(snap: StatSnap, st: std.sys.Stat) -> bool {
+    snap.dev == st.dev
+        && snap.ino == st.inode
+        && snap.ino_hi == st.inode_hi
+        && snap.size == st.len
+        && snap.mtime_ns == st.modified.ns
+        && snap.ctime_ns == st.changed.ns
+}
+
+/// Outcome of attempting to deduplicate a single candidate file.
+@derive(Eq)
+pub enum LinkOutcome {
+    /// Already deduplicated and untouched since recorded in StateIndex.
+    AlreadyDeduped
+    /// Cache miss ingested into CAS; in clone mode the original file already shares extents.
+    CachedInPlace { hash: str, bytes: u64 }
+    /// Replaced worktree file atomically with a clone/hardlink/symlink to existing CAS blob.
+    Deduplicated { hash: str, bytes_saved: u64 }
+    /// Target changed while hashing or staging (active writer); aborted safely with zero mutation.
+    ModifiedDuringHash
+    /// External process / Microsoft Defender transiently blocked access; retry with backoff.
+    TransientBusy { msg: str }
+    /// File vanished before processing completed.
+    SkippedGone
+    /// Path is no longer a regular file (directory, symlink, FIFO, etc.).
+    SkippedNotRegular
+    /// Non-transient I/O error.
+    Failed { msg: str }
+}
+
+/// Attempts to deduplicate one file at `abs_path` (`rel_path` relative to worktree root).
+/// Never deletes the target path before replacement, preserves permissions and `mtime` in clone
+/// mode, verifies TOCTOU invariants before swapping, and cleans up staging files on all error paths.
+pub fn dedup_single_file(
+    abs_path: str,
+    rel_path: str,
+    cache_dir: str,
+    mode: LinkMode,
+    mut index: StateIndex,
+    mut seq: u64,
+    dry_run: bool,
+) -> LinkOutcome needs { std.sys.Fs, Platform } {
+    // Step 1: Initial lstat snapshot
+    let st1_res: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.lstat(abs_path.clone())
+    let st1 = match st1_res {
+        .Ok(s) => s,
+        .Err(e) => {
+            if e.kind is .NotFound { return .SkippedGone }
+            if is_transient_busy_error(e) { return .TransientBusy { msg: "lstat busy: ${e.path}" } }
+            return .Failed { msg: "lstat failed: ${e.path}" }
+        }
+    }
+    if !(st1.kind is .File) {
+        return .SkippedNotRegular
+    }
+
+    // Step 2: O(1) StateIndex fast-skip (also suppresses our own FSEvent echoes!)
+    if index.match_stat(rel_path.clone(), st1) is .Some(recorded_hash) {
+        let bpath = cas_blob_path(cache_dir.clone(), recorded_hash)
+        let blob_ok = std.sys.Fs.exists(bpath) catch { std.sys.IoError { .. } => false }
+        if blob_ok {
+            return .AlreadyDeduped
+        }
+    }
+
+    let snap1 = StatSnap.from_stat(st1)
+
+    // Step 3: Open read-only without following symlinks and verify fstat == snap1
+    let fd_res: Result<std.os.Fd, std.sys.IoError> = try std.sys.Fs.open(abs_path.clone(), .ReadNonBlockNoFollow)
+    let fd = match fd_res {
+        .Ok(f) => f,
+        .Err(e) => {
+            if e.kind is .NotFound { return .SkippedGone }
+            if is_transient_busy_error(e) { return .TransientBusy { msg: "open busy: ${e.path}" } }
+            return .Failed { msg: "open failed: ${e.path}" }
+        }
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+
+    let fst1_res: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat_fd(fd)
+    let fst1 = match fst1_res {
+        .Ok(s) => s,
+        .Err(e) => {
+            if is_transient_busy_error(e) { return .TransientBusy { msg: "fstat busy" } }
+            return .Failed { msg: "fstat failed: ${e.path}" }
+        }
+    }
+    if !(fst1.kind is .File) {
+        return .SkippedNotRegular
+    }
+    if !snap1.matches_stat(fst1) {
+        return .ModifiedDuringHash
+    }
+
+    // Step 4: Stream BLAKE3 hash from open fd
+    let hash_res: Result<(str, u64), std.sys.IoError> = try cas_hash_fd(fd)
+    let (hash_hex, hashed_len) = match hash_res {
+        .Ok(pair) => pair,
+        .Err(e) => {
+            if is_transient_busy_error(e) { return .TransientBusy { msg: "read busy: ${e.path}" } }
+            return .Failed { msg: "hash read failed: ${e.path}" }
+        }
+    }
+    if hashed_len != snap1.size {
+        return .ModifiedDuringHash
+    }
+
+    // Step 5: Post-hash TOCTOU check on BOTH fd and path
+    let fst2_res: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat_fd(fd)
+    let fst2 = match fst2_res {
+        .Ok(s) => s,
+        .Err(_) => return .ModifiedDuringHash,
+    }
+    let st2_res: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.lstat(abs_path.clone())
+    let st2 = match st2_res {
+        .Ok(s) => s,
+        .Err(e) => {
+            if e.kind is .NotFound { return .SkippedGone }
+            return .ModifiedDuringHash
+        }
+    }
+    if !snap1.matches_stat(fst2) || !snap1.matches_stat(st2) {
+        return .ModifiedDuringHash
+    }
+
+    // Step 6: Check CAS
+    let blob_path = cas_blob_path(cache_dir.clone(), hash_hex.clone())
+    let blob_exists = std.sys.Fs.exists(blob_path.clone()) catch {
+        std.sys.IoError { .. } => false,
+    }
+
+    if !blob_exists {
+        if dry_run {
+            return .CachedInPlace { hash: hash_hex, bytes: snap1.size }
+        }
+        let prefer_clone = mode is .Clone
+        let ingest_res: Result<bool, std.sys.IoError> = try cas_ingest_from_fd(
+            cache_dir.clone(),
+            fd,
+            hash_hex.clone(),
+            prefer_clone,
+            mut seq,
+        )
+        let cloned_into_cas = match ingest_res {
+            .Ok(c) => c,
+            .Err(e) => {
+                if is_transient_busy_error(e) { return .TransientBusy { msg: "ingest busy: ${e.path}" } }
+                return .Failed { msg: "ingest failed: ${e.path}" }
+            }
+        }
+        // In Clone mode, cloning FROM worktree -> CAS means both already share physical extents!
+        // Leave the worktree file untouched (zero rename, zero Defender re-scan!).
+        if mode is .Clone && cloned_into_cas {
+            index.record(rel_path, st2, hash_hex.clone(), .Clone)
+            return .CachedInPlace { hash: hash_hex, bytes: snap1.size }
+        }
+        // If mode is Clone but OS refused clone (e.g. MemFs or cross-vol fallback), don't swap pointlessly.
+        if mode is .Clone && !cloned_into_cas {
+            index.record(rel_path, st2, hash_hex.clone(), .Clone)
+            return .CachedInPlace { hash: hash_hex, bytes: snap1.size }
+        }
+        // For Hardlink / Symlink mode, fall through to replace worktree file with link to the 0444 blob.
+    }
+
+    // Already hardlinked to the exact same inode as the CAS blob? Skip swap!
+    if mode is .Hardlink {
+        let bst_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.lstat(blob_path.clone())?) } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        if bst_opt is .Some(bst) && bst.dev == st2.dev && bst.inode == st2.inode && bst.inode != 0 {
+            index.record(rel_path, st2, hash_hex.clone(), .Hardlink)
+            return .AlreadyDeduped
+        }
+    }
+
+    if dry_run {
+        return .Deduplicated { hash: hash_hex, bytes_saved: snap1.size }
+    }
+
+    // Step 7: Cache Hit — stage sibling temp file in the SAME directory for atomic rename
+    let parent_dir = std.path.parent(abs_path.clone()) catch {
+        NotFound => return .Failed { msg: "no parent dir for $abs_path" },
+    }
+    seq += 1
+    let pid = Platform.current_pid()
+    let sibling_tmp = std.path.join(parent_dir, ".litlink.tmp.$pid.$seq")
+    let _ = std.sys.Fs.remove(sibling_tmp.clone()) catch { std.sys.IoError { .. } => () }
+    defer {
+        // Always clean up sibling_tmp if rename did not consume it (ENOENT ignored)
+        let _ = std.sys.Fs.remove(sibling_tmp.clone()) catch { std.sys.IoError { .. } => () }
+    }
+
+    let stage_res: Result<(), std.sys.IoError> = try {
+        match mode {
+            .Clone | .Auto => {
+                let bfd = std.sys.Fs.open(blob_path.clone(), .ReadNonBlockNoFollow)?
+                defer std.sys.Fs.close_quiet(move bfd)
+                let ok_clone = Platform.clone_fd_to_path(bfd, sibling_tmp.clone())?
+                if !ok_clone {
+                    // Fallback to hardlink if clone failed unexpectedly on this volume
+                    std.sys.Fs.link_os(
+                        std.path.OsPath.from_str(blob_path.clone()),
+                        std.path.OsPath.from_str(sibling_tmp.clone()),
+                    )?
+                } else {
+                    // Restore original worktree permission bits (e.g. 0644 or 0755, NOT blob's 0444)
+                    let orig_perm: u32 = (snap1.mode.to_u32()) & 0o7777u32
+                    let restore_mode: u32 = if orig_perm == 0 { 0o644u32 } else { orig_perm }
+                    let _ = Platform.set_mode(sibling_tmp.clone(), restore_mode) catch {
+                        std.sys.IoError { .. } => (),
+                    }
+                    // Restore exact original mtime so MSBuild incremental build up-to-date checks stay valid!
+                    let mtime_ts = std.time.Timestamp { ns: snap1.mtime_ns }
+                    let _ = std.sys.Fs.set_times_nofollow(sibling_tmp.clone(), .Omit, .At { value: mtime_ts }) catch {
+                        std.sys.IoError { .. } => (),
+                    }
+                }
+            }
+            .Hardlink => {
+                std.sys.Fs.link_os(
+                    std.path.OsPath.from_str(blob_path.clone()),
+                    std.path.OsPath.from_str(sibling_tmp.clone()),
+                )?
+            }
+            .Symlink => {
+                std.sys.Fs.symlink(blob_path.clone(), sibling_tmp.clone())?
+            }
+        }
+    }
+    match stage_res {
+        .Ok(_) => (),
+        .Err(e) => {
+            if is_transient_busy_error(e) { return .TransientBusy { msg: "stage busy: ${e.path}" } }
+            return .Failed { msg: "stage failed: ${e.path}" }
+        }
+    }
+
+    // Step 8: Final TOCTOU Guard immediately before atomic swap!
+    let st3_res: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.lstat(abs_path.clone())
+    let st3 = match st3_res {
+        .Ok(s) => s,
+        .Err(e) => {
+            if e.kind is .NotFound { return .SkippedGone }
+            return .ModifiedDuringHash
+        }
+    }
+    if !snap1.matches_stat(st3) {
+        return .ModifiedDuringHash
+    }
+
+    // Step 9: Atomic rename over target (zero ENOENT window, safe even if Defender holds old inode open!)
+    let swap_res: Result<(), std.sys.IoError> = try std.sys.Fs.rename(sibling_tmp.clone(), abs_path.clone())
+    match swap_res {
+        .Ok(_) => (),
+        .Err(e) => {
+            if is_transient_busy_error(e) { return .TransientBusy { msg: "rename busy: ${e.path}" } }
+            return .Failed { msg: "rename failed: ${e.path}" }
+        }
+    }
+
+    // Step 10: Capture post-swap stat immediately for O(1) self-echo suppression
+    let post_st_res: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.lstat(abs_path)
+    if post_st_res is .Ok(post_st) {
+        index.record(rel_path, post_st, hash_hex.clone(), mode)
+    }
+    .Deduplicated { hash: hash_hex, bytes_saved: snap1.size }
+}

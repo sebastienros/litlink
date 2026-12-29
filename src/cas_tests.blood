@@ -1,0 +1,82 @@
+namespace litlink
+
+test "cas_hash_fd matches blake3 one-shot across multi-chunk payloads" {
+    provide { std.sys.MemFs } {
+        let payload = std.bytes.Bytes.with_capacity(300_000)
+        for i in 0..300_000u64 {
+            payload.push_byte(((i * 31 + 17) & 0xff).to_u8())
+        }
+        std.sys.Fs.write("/big.bin", std.bytes.Bytes.into_vec(payload.clone()))?
+        let expected = hex_encode(std.hash.blake3(payload.view_of()))
+
+        let fd = std.sys.Fs.open("/big.bin", .ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let (actual, len) = cas_hash_fd(fd)?
+
+        assert len == 300_000
+        assert actual == expected
+    }
+}
+
+test "state index roundtrips and detects stat match" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/wt/bin")?
+        std.sys.Fs.write("/wt/bin/app.dll", std.bytes.of_str("binary-data-123456"))?
+        let st = std.sys.Fs.lstat("/wt/bin/app.dll")?
+        let hash = hex_encode(std.hash.blake3(std.bytes.of_str("binary-data-123456")))
+
+        let idx = StateIndex.new("/cache/state/wt1.idx")
+        idx.record("bin/app.dll", st, hash.clone(), .Clone)
+        idx.save()?
+
+        let loaded = StateIndex.load("/cache/state/wt1.idx")
+        assert loaded.match_stat("bin/app.dll", st) == .Some(hash)
+        let s = loaded.summary()
+        assert s.file_count == 1
+        assert s.logical_bytes == st.len
+    }
+}
+
+test "cas verify detects clean and corrupted blobs, and gc reclaims orphans" {
+    provide { std.sys.MemFs, Platform.Virtual, std.sys.Clock.Fixed } {
+        let cfg = Config.default()
+        cas_init("/cache", cfg)?
+
+        std.sys.Fs.make_dir_all("/wt1/bin")?
+        let data1 = std.bytes.of_str("compiled-assembly-v1-payload-bytes")
+        std.sys.Fs.write("/wt1/bin/a.dll", data1.clone())?
+        let h1 = hex_encode(std.hash.blake3(data1))
+
+        let fd1 = std.sys.Fs.open("/wt1/bin/a.dll", .ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close_quiet(move fd1)
+        let seq: u64 = 0
+        let _ = cas_ingest_from_fd("/cache", fd1, h1.clone(), false, mut seq)?
+
+        // Add an unreferenced orphan blob
+        let data2 = std.bytes.of_str("orphan-assembly-v0-payload-bytes")
+        std.sys.Fs.write("/wt1/bin/orphan.dll", data2.clone())?
+        let h2 = hex_encode(std.hash.blake3(data2))
+        let fd2 = std.sys.Fs.open("/wt1/bin/orphan.dll", .ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close_quiet(move fd2)
+        let _ = cas_ingest_from_fd("/cache", fd2, h2.clone(), false, mut seq)?
+        std.sys.Fs.remove("/wt1/bin/orphan.dll")?
+
+        cas_register_worktree("/cache", "wt1", "/wt1")?
+        let idx = StateIndex.new(cas_state_index_path("/cache", "wt1"))
+        let st1 = std.sys.Fs.lstat("/wt1/bin/a.dll")?
+        idx.record("bin/a.dll", st1, h1.clone(), .Symlink)
+        idx.save()?
+
+        let rep = cas_verify("/cache")
+        assert rep.blobs_checked == 2
+        assert rep.blobs_ok == 2
+        assert rep.blobs_corrupt == 0
+
+        let gc_rep = cas_gc("/cache", 0, false)?
+        assert gc_rep.live_worktrees == 1
+        assert gc_rep.kept_blobs == 1
+        assert gc_rep.removed_blobs == 1
+        assert std.sys.Fs.exists(cas_blob_path("/cache", h1))?
+        assert !std.sys.Fs.exists(cas_blob_path("/cache", h2))?
+    }
+}

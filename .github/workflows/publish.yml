@@ -1,0 +1,350 @@
+name: Publish
+
+# A semver tag v*.*.* (pointing to a commit on main) validates the tag, builds native
+# binaries for Linux (x64), macOS (arm64), and Windows (x64), verifies install.sh and
+# install.ps1 end-to-end against the built archives, and publishes a GitHub Release with
+# the archives, install scripts, and SHA256SUMS.txt.
+# Running via workflow_dispatch performs a dry run without publishing a release.
+
+permissions:
+  contents: read
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Version for dry-run archives (e.g. 0.1.0-dryrun)
+        type: string
+        default: 0.0.0-dryrun
+
+concurrency:
+  group: publish-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.release.outputs.version }}
+      prerelease: ${{ steps.release.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Validate release tag
+        id: release
+        shell: bash
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          if [ "$GITHUB_EVENT_NAME" = "push" ]; then
+            core_identifier='(0|[1-9][0-9]*)'
+            prerelease_identifier='(0|[1-9][0-9]*|[0-9A-Za-z-]*[A-Za-z-][0-9A-Za-z-]*)'
+            release_pattern="^v${core_identifier}\.${core_identifier}\.${core_identifier}(-${prerelease_identifier}(\.${prerelease_identifier})*)?$"
+            if [[ ! "$GITHUB_REF_NAME" =~ $release_pattern ]]; then
+              echo "::error::Release tags must be semantic versions such as v0.1.0 or v0.1.0-preview.1."
+              exit 1
+            fi
+
+            git fetch origin main --depth=0 || true
+            release_commit="$(git rev-parse "${GITHUB_REF_NAME}^{commit}")"
+            if ! git merge-base --is-ancestor "$release_commit" origin/main; then
+              echo "::error::Release tags must point to a commit contained in origin/main."
+              exit 1
+            fi
+
+            VERSION="${GITHUB_REF_NAME#v}"
+          else
+            VERSION="${INPUT_VERSION#v}"
+          fi
+
+          if [[ "$VERSION" == *-* ]]; then
+            PRERELEASE="true"
+          else
+            PRERELEASE="false"
+          fi
+
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "prerelease=${PRERELEASE}" >> "$GITHUB_OUTPUT"
+          echo "Validated release version: ${VERSION} (prerelease=${PRERELEASE})"
+
+  package:
+    name: package (${{ matrix.rid }})
+    needs: validate
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - { os: ubuntu-24.04, rid: linux-x64 }
+          - { os: macos-latest, rid: osx-arm64 }
+          - { os: windows-latest, rid: win-x64 }
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install Blood
+        shell: bash
+        run: bash scripts/setup-blood.sh
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/blood
+            ~/Library/Caches/blood
+            ~/AppData/Local/blood/cache
+          key: blood-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('package.lock') }}
+          restore-keys: |
+            blood-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Fetch Blood packages
+        shell: bash
+        run: blood pkg fetch
+
+      - name: Check and test
+        shell: bash
+        run: |
+          blood check
+          blood test
+
+      - name: Build, smoke test, and archive litlink (${{ matrix.rid }})
+        shell: bash
+        env:
+          VERSION: ${{ needs.validate.outputs.version }}
+          RID: ${{ matrix.rid }}
+        run: |
+          set -euo pipefail
+          case "$RID" in
+            win-*) BIN="litlink.exe" ;;
+            *)     BIN="litlink" ;;
+          esac
+          if [ "$RID" = "linux-x64" ]; then
+            export BLOOD_CPU=generic
+          fi
+
+          blood build litlink.main -o "./${BIN}"
+          if [ "$BIN" = "litlink" ]; then
+            chmod +x "./${BIN}"
+          fi
+          "./${BIN}" --version
+
+          # Guard against accidentally raising the x86-64 ISA baseline above x86-64-v1 on Linux.
+          if [ "$RID" = "linux-x64" ]; then
+            needed="$(readelf -n ./litlink | sed -n 's/.*x86 ISA needed: //p')"
+            echo "x86 ISA needed: ${needed:-none}"
+            if printf '%s\n' "$needed" | grep -q 'x86-64-v[234]'; then
+              echo "::error::linux-x64 binary requires $needed (above x86-64-baseline)"
+              exit 1
+            fi
+          fi
+
+          # Smoke-test the native binary on a real two-worktree dedup pass.
+          SMOKE="$(mktemp -d)"
+          mkdir -p "$SMOKE/wt1/bin" "$SMOKE/wt2/bin"
+          python3 -c "open('$SMOKE/wt1/bin/Core.dll', 'wb').write(b'L' * 65536)"
+          python3 -c "open('$SMOKE/wt2/bin/Core.dll', 'wb').write(b'L' * 65536)"
+          "./${BIN}" cache create "$SMOKE/cache" --min-size 16KB
+          "./${BIN}" sync "$SMOKE/wt1" "$SMOKE/wt2" --cache "$SMOKE/cache"
+          "./${BIN}" verify --cache "$SMOKE/cache"
+          rm -rf "$SMOKE"
+
+          STAGE="litlink-${VERSION}-${RID}"
+          mkdir -p "dist/$STAGE"
+          cp "./${BIN}" "dist/$STAGE/${BIN}"
+          cp LICENSE README.md "dist/$STAGE/"
+          case "$RID" in
+            win-*)
+              pwsh -NoProfile -Command "Compress-Archive -Path 'dist/${STAGE}' -DestinationPath 'dist/${STAGE}.zip' -Force"
+              ls -lh "dist/${STAGE}.zip"
+              ;;
+            *)
+              chmod 755 "dist/$STAGE/${BIN}"
+              tar -czf "dist/${STAGE}.tar.gz" -C dist "$STAGE"
+              ls -lh "dist/${STAGE}.tar.gz"
+              ;;
+          esac
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.rid }}
+          path: |
+            dist/litlink-*.tar.gz
+            dist/litlink-*.zip
+          retention-days: 7
+
+  test-install:
+    name: test installer (${{ matrix.rid }})
+    needs: [validate, package]
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - { os: ubuntu-24.04, rid: linux-x64 }
+          - { os: macos-latest, rid: osx-arm64 }
+          - { os: windows-latest, rid: win-x64 }
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-${{ matrix.rid }}
+          path: release
+
+      - name: Verify install.sh installs, runs, and uninstalls litlink
+        if: runner.os != 'Windows'
+        shell: bash
+        env:
+          VERSION: ${{ needs.validate.outputs.version }}
+        run: |
+          set -euo pipefail
+          if command -v sha256sum >/dev/null 2>&1; then
+            (cd release && sha256sum litlink-*.tar.gz > SHA256SUMS.txt)
+          else
+            (cd release && shasum -a 256 litlink-*.tar.gz > SHA256SUMS.txt)
+          fi
+
+          python3 -m http.server 18766 --bind 127.0.0.1 --directory release >/tmp/http.log 2>&1 &
+          SERVER_PID=$!
+          trap 'kill "$SERVER_PID" 2>/dev/null || true' EXIT
+          sleep 1
+
+          TMP_DIR="$(mktemp -d)"
+          sh install.sh --version "$VERSION" --base-url "http://127.0.0.1:18766" --install-dir "$TMP_DIR/litlink" --no-modify-path
+          "$TMP_DIR/litlink/bin/litlink" --version
+          "$TMP_DIR/litlink/bin/litlink" help >/dev/null
+
+          sh install.sh --uninstall --install-dir "$TMP_DIR/litlink"
+          test ! -e "$TMP_DIR/litlink/bin/litlink"
+          rm -rf "$TMP_DIR"
+
+      - name: Verify install.ps1 installs, runs, and uninstalls litlink
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.validate.outputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $lines = Get-ChildItem -LiteralPath release -Filter 'litlink-*.zip' | ForEach-Object {
+            $hash = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $($_.Name)"
+          }
+          [IO.File]::WriteAllLines((Join-Path (Resolve-Path release).Path 'SHA256SUMS.txt'), [string[]] $lines)
+
+          $server = Start-Process -FilePath python -ArgumentList @('-m', 'http.server', '18766', '--bind', '127.0.0.1', '--directory', 'release') -PassThru -NoNewWindow
+          $tmpDir = Join-Path ([IO.Path]::GetTempPath()) ("litlink-test-" + [Guid]::NewGuid().ToString('n'))
+          New-Item -ItemType Directory -Path $tmpDir | Out-Null
+          try {
+            Start-Sleep -Seconds 2
+            $installDir = Join-Path $tmpDir 'litlink'
+            ./install.ps1 -Version $env:VERSION -BaseUrl 'http://127.0.0.1:18766' -InstallDir $installDir -NoModifyPath
+            $exe = Join-Path $installDir 'bin\litlink.exe'
+            & $exe --version
+            if ($LASTEXITCODE -ne 0) { throw "litlink.exe --version failed with $LASTEXITCODE" }
+            & $exe help | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "litlink.exe help failed with $LASTEXITCODE" }
+
+            ./install.ps1 -Uninstall -InstallDir $installDir
+            if (Test-Path -LiteralPath $exe) {
+              throw "$exe still exists after uninstall"
+            }
+          }
+          finally {
+            if ($server -and -not $server.HasExited) {
+              Stop-Process -Id $server.Id -Force -ErrorAction SilentlyContinue
+            }
+            Remove-Item -LiteralPath $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
+          }
+
+  release:
+    if: github.event_name == 'push'
+    needs: [validate, package, test-install]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      attestations: write
+      id-token: write
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: release
+          merge-multiple: true
+
+      - name: Bundle install scripts and generate SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          cp install.sh release/install.sh
+          cp install.ps1 release/install.ps1
+          chmod 755 release/install.sh
+          (cd release && sha256sum litlink-*.tar.gz litlink-*.zip install.sh install.ps1 > SHA256SUMS.txt)
+          ls -lh release
+          cat release/SHA256SUMS.txt
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            release/litlink-*.tar.gz
+            release/litlink-*.zip
+
+      - name: Create or update GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.validate.outputs.version }}
+          PRERELEASE: ${{ needs.validate.outputs.prerelease }}
+        run: |
+          set -euo pipefail
+          cat > release-notes.md <<EOF
+          ### Install litlink ${VERSION}
+
+          **macOS (Apple silicon) and Linux (x64):**
+          \`\`\`sh
+          curl -fsSL https://github.com/sebastienros/litlink/releases/download/v${VERSION}/install.sh | sh -s -- --version ${VERSION}
+          \`\`\`
+
+          **Windows (x64, PowerShell):**
+          \`\`\`powershell
+          & ([scriptblock]::Create((irm https://github.com/sebastienros/litlink/releases/download/v${VERSION}/install.ps1))) -Version ${VERSION}
+          \`\`\`
+
+          Or download a platform archive below, verify it against \`SHA256SUMS.txt\`, and put \`litlink\` on your \`PATH\`.
+
+          | Platform | Archive |
+          | --- | --- |
+          | macOS Apple silicon (arm64) | \`litlink-${VERSION}-osx-arm64.tar.gz\` |
+          | Linux x86-64 (glibc) | \`litlink-${VERSION}-linux-x64.tar.gz\` |
+          | Windows x86-64 | \`litlink-${VERSION}-win-x64.zip\` |
+
+          Documentation: https://sebastienros.github.io/litlink/
+          EOF
+
+          EXTRA_FLAGS=()
+          if [ "$PRERELEASE" = "true" ]; then
+            EXTRA_FLAGS+=(--prerelease)
+          fi
+
+          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" release/* --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" release/* \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "litlink ${VERSION}" \
+              --notes "$(cat release-notes.md)" \
+              --generate-notes \
+              "${EXTRA_FLAGS[@]}"
+          fi

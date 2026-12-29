@@ -1,0 +1,98 @@
+---
+title: litlink
+description: Transparent file deduplication for Git worktrees and build outputs (dotnet build, APFS CoW clones, native FSEvents watcher), written in Blood.
+layout: base.html
+body_class: home
+---
+<main class="ll-home" id="main">
+  <section class="ll-hero">
+    <div class="ll-hero__eyebrow">Written in Blood • 1.6 MB native binary • ~2.1 MiB RSS</div>
+    <h1 class="ll-hero__title">Stop duplicating gigabytes across Git worktrees.</h1>
+    <p class="ll-hero__lede">
+      <strong>litlink</strong> transparently intercepts build outputs (like <code>dotnet build</code>&rsquo;s
+      <code>bin/</code> and <code>obj/</code>) and deduplicates them into a BLAKE3 Content-Addressed Store
+      using zero-copy APFS Copy-on-Write clones — without breaking incremental rebuilds,
+      <code>git status</code>, or Microsoft Defender.
+    </p>
+    <div class="ll-hero__actions">
+      <a class="ll-btn ll-btn--primary" href="{{ meta.base }}guide/getting-started/">Get started</a>
+      <a class="ll-btn ll-btn--ghost" href="{{ meta.base }}guide/how-it-works/">How it works</a>
+      <a class="ll-btn ll-btn--ghost" href="{{ meta.base }}guide/agent-skill/">Agent skill</a>
+    </div>
+
+    <div class="ll-install-grid">
+      <div class="ll-install-box">
+        <div class="ll-install-box__label">macOS (arm64) &amp; Linux (x64)</div>
+        <pre><code>curl -fsSL https://github.com/sebastienros/litlink/releases/latest/download/install.sh | sh</code></pre>
+      </div>
+      <div class="ll-install-box">
+        <div class="ll-install-box__label">Windows (x64, PowerShell)</div>
+        <pre><code>irm https://github.com/sebastienros/litlink/releases/latest/download/install.ps1 | iex</code></pre>
+      </div>
+    </div>
+  </section>
+
+  <section class="ll-demo" aria-label="How litlink works demo video">
+    <div class="ll-demo__header">
+      <h2>See how litlink works in 38 seconds</h2>
+      <p>Silent visual walkthrough — no audio required.</p>
+    </div>
+    <div class="ll-demo__frame">
+      <video controls autoplay muted loop playsinline preload="metadata" poster="{{ meta.base }}assets/demo-poster.png">
+        <source src="{{ meta.base }}assets/demo.mp4" type="video/mp4">
+        Your browser does not support HTML5 video. Watch the demo on <a href="{{ meta.repo }}">GitHub</a>.
+      </video>
+    </div>
+  </section>
+
+  <section class="ll-features">
+    <div class="ll-feature">
+      <h3>Zero-Copy APFS CoW Clones</h3>
+      <p>
+        Defaults to <code>fclonefileat</code> on macOS APFS and <code>FICLONE</code> on Linux Btrfs/XFS.
+        Deduplicated files consume zero extra SSD blocks yet remain normal files with independent
+        <code>mtime</code>s and safe in-place writes for <code>csc</code> and MSBuild.
+      </p>
+    </div>
+    <div class="ll-feature">
+      <h3>Transparent FSEvents Daemon</h3>
+      <p>
+        Run <code>litlink watch --all-worktrees --daemon</code> once and keep running plain
+        <code>dotnet build</code>. New worktrees created with <code>git worktree add</code> are
+        discovered and attached automatically.
+      </p>
+    </div>
+    <div class="ll-feature">
+      <h3>Built for Real Antivirus</h3>
+      <p>
+        Tested locally with Microsoft Defender active. Atomic temp-sibling <code>rename()</code> swaps
+        leave zero <code>ENOENT</code> window, TOCTOU checks protect active writers, and transient
+        locks retry cleanly with exponential backoff.
+      </p>
+    </div>
+    <div class="ll-feature">
+      <h3>Zero Source-Code Churn</h3>
+      <p>
+        Reads <code>.git/index</code> directly in pure Blood (zero <code>git</code> subprocesses) to skip
+        tracked source files and anything under <code>32 KiB</code> by default, focusing purely on
+        heavy build outputs.
+      </p>
+    </div>
+    <div class="ll-feature">
+      <h3>Custom &amp; Local Caches</h3>
+      <p>
+        Defaults to a local <code>.litlink/</code> folder inside your main repo (auto-excluded via
+        <code>.git/info/exclude</code>), or point <code>--cache</code> / <code>.litlink.toml</code> at any
+        custom per-repo or shared directory.
+      </p>
+    </div>
+    <div class="ll-feature">
+      <h3>Ready for AI Coding Agents</h3>
+      <p>
+        Ships as a multi-agent plugin &amp; skill (Antigravity, Claude Code, Cursor) so autonomous
+        agents spawning parallel Git worktrees know how to install and operate <code>litlink</code>
+        automatically.
+      </p>
+    </div>
+  </section>
+</main>

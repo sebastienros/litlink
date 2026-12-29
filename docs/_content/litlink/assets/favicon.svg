@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#18121e"/>
+      <stop offset="100%" stop-color="#2b1220"/>
+    </linearGradient>
+    <linearGradient id="accent" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#ff5a4e"/>
+      <stop offset="100%" stop-color="#f59e0b"/>
+    </linearGradient>
+  </defs>
+  <rect x="12" y="12" width="104" height="104" rx="22" fill="url(#bg)" stroke="#ff5a4e" stroke-opacity="0.35" stroke-width="2.5"/>
+  <!-- Three worktree nodes converging into one central CAS block -->
+  <line x1="36" y1="38" x2="64" y2="82" stroke="url(#accent)" stroke-width="5.5" stroke-linecap="round"/>
+  <line x1="64" y1="34" x2="64" y2="82" stroke="url(#accent)" stroke-width="5.5" stroke-linecap="round"/>
+  <line x1="92" y1="38" x2="64" y2="82" stroke="url(#accent)" stroke-width="5.5" stroke-linecap="round"/>
+  <circle cx="36" cy="38" r="8.5" fill="#f8fafc"/>
+  <circle cx="64" cy="34" r="8.5" fill="#f8fafc"/>
+  <circle cx="92" cy="38" r="8.5" fill="#f8fafc"/>
+  <rect x="46" y="76" width="36" height="24" rx="7" fill="url(#accent)"/>
+  <line x1="55" y1="88" x2="73" y2="88" stroke="#18121e" stroke-width="4" stroke-linecap="round"/>
+</svg>

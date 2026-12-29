@@ -1,0 +1,496 @@
+namespace litlink
+
+/// One path waiting in the watcher's settle / retry queue.
+@derive(Copy, Eq)
+pub struct PendingItem {
+    pub due_ns: u64
+    pub attempts: u64
+}
+
+/// Builds a `watch.Config` appropriate for deduplicating build outputs (never ignores `.gitignore`d
+/// directories like `bin/` and `obj/`, but always excludes `.litlink.tmp.*` and the cache folder).
+pub fn make_watch_config(worktree_roots: [str], cache_dir: str) -> watch.Config {
+    let ignores: Vec<str> = [
+        ".litlink.tmp.*",
+        ".litlink.probe.*",
+        ".git/objects",
+        ".git/logs",
+        ".git/refs",
+        ".git/hooks",
+    ]
+    let clean_cache = strip_trailing_slash(cache_dir)
+    for i in 0..worktree_roots.len() {
+        if relative_to_root(worktree_roots[i], clean_cache) is .Some(rel_cache) {
+            if !rel_cache.is_empty() {
+                ignores.push(rel_cache)
+            }
+        }
+    }
+    watch.Config {
+        ignore: ignores,
+        coalesce_ms: 50,
+        gitignore: false,
+    }
+}
+
+/// Finds which `WorktreeEngine` owns `abs_path` (longest matching root prefix).
+priv fn find_engine_for_path(engines: [WorktreeEngine], abs_path: str) -> Option<u64> {
+    let best_idx: Option<u64> = .None
+    let best_len: u64 = 0
+    for i in 0..engines.len() {
+        let root = engines[i].repo.worktree_root
+        if is_path_within(abs_path, root) && root.len() >= best_len {
+            best_idx = .Some(i)
+            best_len = root.len()
+        }
+    }
+    best_idx
+}
+
+priv fn release_optional_lock(move lock: Option<std.sys.Fs.Lock>, pid_path: str) needs { std.sys.Fs } {
+    match move lock {
+        .Some(lk) => {
+            std.sys.Fs.Lock.release(move lk)
+            let _ = remove_quiet(pid_path)
+        }
+        .None => (),
+    }
+}
+
+/// Runs the real-time FSEvents/inotify/ReadDirectoryChangesW watcher over one or more worktrees.
+/// Handles SIGINT/SIGTERM cleanly, hot-reloads `.git/index`, auto-attaches newly created Git
+/// worktrees when `watch_all_worktrees` is true, and retries Defender/writer busy contention.
+pub fn run_watcher(
+    initial_roots: Vec<str>,
+    cli_cache: Option<str>,
+    env_cache: Option<str>,
+    home_dir: Option<str>,
+    mode_override: Option<LinkMode>,
+    min_size_override: Option<u64>,
+    skip_tracked_override: Option<bool>,
+    settle_ms_override: Option<u64>,
+    watch_all_worktrees: bool,
+    initial_sync: bool,
+    write_pidfile: bool,
+    quiet: bool,
+) -> u8 needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Signals,
+    std.sys.Stdio,
+    std.os.Libc,
+    Platform,
+} fails { ConfigError, std.sys.IoError } {
+    if initial_roots.is_empty() {
+        std.sys.Stdio.eprintln("litlink watch: no directories to watch")
+        return 2
+    }
+
+    let primary_repo = discover_repo(initial_roots[0])
+    let base_cfg = resolve_effective_config(
+        primary_repo.clone(),
+        cli_cache.clone(),
+        env_cache.clone(),
+        home_dir.clone(),
+    )?
+    apply_cli_overrides(
+        mut base_cfg,
+        mode_override,
+        min_size_override,
+        skip_tracked_override,
+        settle_ms_override,
+    )
+    cas_init(base_cfg.cache_dir.clone(), base_cfg.clone())?
+
+    // Optional daemon lock + PID file
+    let pid_path = std.path.join(base_cfg.cache_dir.clone(), "daemon.pid")
+    let lock_path = std.path.join(base_cfg.cache_dir.clone(), "daemon.lock")
+    let daemon_lock: Option<std.sys.Fs.Lock> = if write_pidfile {
+        let locked = std.sys.Fs.try_lock_path(lock_path.clone(), .Exclusive)?
+        match move locked {
+            .Some(lk) => .Some(move lk),
+            .None => {
+                std.sys.Stdio.eprintln("litlink watch: another daemon is already active for ${base_cfg.cache_dir}")
+                return 1
+            }
+        }
+    } else {
+        .None
+    }
+    defer release_optional_lock(move daemon_lock, pid_path.clone())
+    if write_pidfile {
+        let pid = Platform.current_pid()
+        std.sys.Fs.write_atomic(pid_path.clone(), std.bytes.of_str("$pid\n"))?
+    }
+
+    // Build initial target worktree list
+    let target_roots: Vec<str> = []
+    let seen_roots: Set<str> = Set.new()
+    for r in initial_roots {
+        let rc = discover_repo(r)
+        if watch_all_worktrees && rc.is_git {
+            for wt in list_all_worktrees(rc) {
+                if seen_roots.insert(wt.clone()) {
+                    target_roots.push(wt.clone())
+                }
+            }
+        } else if seen_roots.insert(rc.worktree_root.clone()) {
+            target_roots.push(rc.worktree_root)
+        }
+    }
+
+    // Open WorktreeEngine per root
+    let engines: Vec<WorktreeEngine> = []
+    let root_id_to_engine: Map<u32, u64> = Map.new()
+    for r in target_roots {
+        let rc = discover_repo(r)
+        let eng = WorktreeEngine.open(rc, base_cfg, false)?
+        engines.push(eng)
+    }
+
+    // Optional initial sync so existing build files are deduplicated immediately
+    if initial_sync {
+        for i in 0..engines.len() {
+            let _ = sync_worktree(mut engines[i])?
+        }
+    }
+
+    // Open recursive watcher
+    let wcfg = make_watch_config(target_roots.view_of(), base_cfg.cache_dir.clone())
+    let watcher = watch.Watch.open(move wcfg)?
+    defer watcher.close()
+
+    for i in 0..engines.len() {
+        let wt_root = engines[i].repo.worktree_root.clone()
+        if watcher.attach(wt_root) is .Some(rid) {
+            root_id_to_engine.insert(rid, i)
+        }
+    }
+
+    // Watch `<common_dir>/worktrees` for newly added git worktrees when `--all-worktrees` is set
+    let wt_admin_dir = if watch_all_worktrees && primary_repo.is_git && !primary_repo.common_dir.is_empty() {
+        let d = std.path.join(primary_repo.common_dir.clone(), "worktrees")
+        let _ = std.sys.Fs.make_dir_all(d.clone()) catch { std.sys.IoError { .. } => () }
+        let _ = watcher.attach(d.clone())
+        d
+    } else {
+        ""
+    }
+
+    if !quiet {
+        let eff = if engines.is_empty() { base_cfg.mode } else { engines[0].effective_mode }
+        std.sys.Stdio.eprintln(
+            "litlink: watching ${engines.len()} worktree(s) [mode=${eff.as_str()}, cache=${base_cfg.cache_dir}, min_size=${format_bytes(base_cfg.min_size)}, settle=${base_cfg.settle_ms}ms]"
+        )
+    }
+
+    // Listen for SIGINT / SIGTERM for clean shutdown
+    let sig_watcher = std.sys.Signals.open([.Int, .Term])?
+    defer {
+        let _ = std.sys.Signals.close(move sig_watcher) catch { std.sys.IoError { .. } => () }
+    }
+
+    let pending: Map<str, PendingItem> = Map.new()
+    let batch: Vec<watch.Event> = []
+    let overflows: Vec<watch.Overflow> = []
+    let settle_ns: u64 = base_cfg.settle_ms * 1_000_000
+    let last_flush_ns: u64 = std.sys.Clock.now()
+    let flush_interval_ns: u64 = 2_000_000_000 // 2 seconds
+
+    loop {
+        // Check termination signals
+        let sig = std.sys.Signals.try_recv(sig_watcher) catch {
+            std.sys.IoError { .. } => .None,
+        }
+        if sig is .Some(_) {
+            break
+        }
+
+        // Wait up to 50ms for new filesystem events
+        batch.clear()
+        let _ = watcher.next_batch(mut batch, 50) catch {
+            std.sys.IoError { .. } => 0,
+        }
+
+        let now_ns = std.sys.Clock.now()
+
+        // Handle kernel queue overflows via incremental rescan
+        overflows.clear()
+        let n_ov = watcher.take_overflow(mut overflows)
+        if n_ov > 0 {
+            for ov in overflows {
+                if root_id_to_engine.lookup(ov.root_id) is .Some(ei) {
+                    if ei < engines.len() {
+                        let _ = sync_worktree(mut engines[ei]) catch {
+                            std.sys.IoError { .. } => DedupStats {},
+                        }
+                    }
+                }
+            }
+        }
+
+        let check_new_worktrees = false
+        for ev in batch {
+            let p = ev.path
+            // Check if a new git worktree was added under `<common_dir>/worktrees`
+            if !wt_admin_dir.is_empty() && is_path_within(p, wt_admin_dir) {
+                check_new_worktrees = true
+                continue
+            }
+            let .Some(ei) = find_engine_for_path(engines.view_of(), p) else {
+                continue
+            }
+            // Hot-reload tracked files when `.git/index` changes
+            if !engines[ei].filter.git_index_path.is_empty() && p == engines[ei].filter.git_index_path {
+                let _ = engines[ei].filter.reload_tracked_if_changed()
+                continue
+            }
+            if relative_to_root(engines[ei].repo.worktree_root, p) is .Some(rel) {
+                if engines[ei].filter.is_internal_path(p, rel) {
+                    continue
+                }
+                if ev.kind is .Delete {
+                    engines[ei].index.remove(rel)
+                    let _ = pending.remove(p)
+                } else {
+                    pending.insert(p.clone(), PendingItem {
+                        due_ns: now_ns + settle_ns,
+                        attempts: 0,
+                    })
+                }
+            }
+        }
+
+        // Auto-attach newly added Git worktrees
+        if check_new_worktrees {
+            for wt in list_all_worktrees(primary_repo) {
+                if seen_roots.insert(wt.clone()) {
+                    let rc = discover_repo(wt)
+                    let eng_opt: Option<WorktreeEngine> = try {
+                        .Some(WorktreeEngine.open(rc, base_cfg, false)?)
+                    } catch {
+                        std.sys.IoError { .. } => .None,
+                    }
+                    if eng_opt is .Some(new_eng) {
+                        let idx_new = engines.len()
+                        engines.push(new_eng)
+                        if watcher.attach(wt) is .Some(rid) {
+                            root_id_to_engine.insert(rid, idx_new)
+                        }
+                        if !quiet {
+                            std.sys.Stdio.eprintln("litlink: auto-attached new worktree $wt")
+                        }
+                    }
+                }
+            }
+        }
+
+        // Drain matured paths from pending settle/retry queue
+        if !pending.is_empty() {
+            let ready_paths: Vec<str> = []
+            let ready_attempts: Vec<u64> = []
+            let keys = pending.keys_view()
+            for i in 0..keys.len() {
+                let k = keys[i]
+                if pending.get_view(k) is .Some(item) {
+                    if item.due_ns <= now_ns {
+                        ready_paths.push(k.clone())
+                        ready_attempts.push(item.attempts)
+                    }
+                }
+            }
+            for i in 0..ready_paths.len() {
+                let p = ready_paths[i].clone()
+                let attempts = ready_attempts[i]
+                let _ = pending.remove(p.clone())
+                let .Some(ei) = find_engine_for_path(engines.view_of(), p.clone()) else {
+                    continue
+                }
+                let prev_saved = engines[ei].stats.bytes_saved
+                let disp = engines[ei].process_path(p.clone())
+                match disp {
+                    .Done => {
+                        let delta = engines[ei].stats.bytes_saved - prev_saved
+                        if !quiet && delta > 0 {
+                            std.sys.Stdio.eprintln("litlink: deduped $p (saved ${format_bytes(delta)})")
+                        }
+                    }
+                    .RetryBusy | .RetryModified => {
+                        if attempts < base_cfg.max_retries {
+                            engines[ei].stats.retries += 1
+                            let backoff_ns = retry_backoff_ms(attempts) * 1_000_000
+                            pending.insert(p, PendingItem {
+                                due_ns: now_ns + backoff_ns,
+                                attempts: attempts + 1,
+                            })
+                        } else if disp is .RetryBusy {
+                            engines[ei].stats.deferred_busy += 1
+                            if !quiet {
+                                std.sys.Stdio.eprintln("litlink: skipped busy path after retries: $p")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Periodic state flush
+        if now_ns >= last_flush_ns + flush_interval_ns {
+            for i in 0..engines.len() {
+                let _ = engines[i].flush() catch { std.sys.IoError { .. } => () }
+            }
+            last_flush_ns = now_ns
+        }
+    }
+
+    // Final flush on clean shutdown
+    let total = DedupStats {}
+    for i in 0..engines.len() {
+        let _ = engines[i].flush() catch { std.sys.IoError { .. } => () }
+        total.add(engines[i].stats)
+    }
+    if !quiet {
+        std.sys.Stdio.eprintln(
+            "litlink: stopped watcher (deduplicated=${total.deduplicated}, cached_new=${total.cached_new}, saved=${format_bytes(total.bytes_saved)}, retries=${total.retries}, deferred_busy=${total.deferred_busy})"
+        )
+    }
+    0
+}
+
+/// Applies explicit CLI flag overrides on top of a resolved Config.
+pub fn apply_cli_overrides(
+    mut cfg: Config,
+    mode_override: Option<LinkMode>,
+    min_size_override: Option<u64>,
+    skip_tracked_override: Option<bool>,
+    settle_ms_override: Option<u64>,
+) {
+    if mode_override is .Some(m) {
+        cfg.mode = m
+    }
+    if min_size_override is .Some(ms) {
+        cfg.min_size = ms
+    }
+    if skip_tracked_override is .Some(st) {
+        cfg.skip_tracked = st
+    }
+    if settle_ms_override is .Some(sm) {
+        cfg.settle_ms = sm
+    }
+}
+
+/// Reads PID from `<cache>/daemon.pid` if present.
+pub fn read_daemon_pid(cache_dir: str) -> Option<u32> needs { std.sys.Fs } {
+    let pid_path = std.path.join(cache_dir, "daemon.pid")
+    let text = std.sys.Fs.read_text(pid_path) catch {
+        std.sys.IoError { .. } => return .None,
+        std.Malformed { .. } => return .None,
+    }
+    let trimmed = text.trim()
+    let parsed = std.num.parse_u64(trimmed) catch {
+        std.Malformed { .. } | std.Overflow { .. } => return .None,
+    }
+    if parsed == 0 || parsed > 2_147_483_647 {
+        return .None
+    }
+    .Some(parsed.to_u32())
+}
+
+/// Spawns `litlink watch --_daemon-child ...` as a detached background daemon.
+pub fn spawn_watch_daemon(
+    cache_dir: str,
+    forward_args: Vec<str>,
+) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, Platform } fails { std.sys.IoError } {
+    if read_daemon_pid(cache_dir.clone()) is .Some(existing_pid) {
+        if Platform.process_alive(existing_pid) {
+            std.sys.Stdio.write_out("litlink daemon already running (pid $existing_pid) for $cache_dir\n")?
+            return 0
+        }
+    }
+
+    let exe = std.sys.Process.self_path()?
+    let args: Vec<str> = ["watch", "--_daemon-child"]
+    for a in forward_args {
+        args.push(a.clone())
+    }
+    let log_path = std.path.join(cache_dir.clone(), "daemon.log")
+    std.sys.Fs.make_dir_all(cache_dir.clone())?
+
+    let cmd = std.sys.Command {
+        program: exe,
+        args: args,
+        cwd: "",
+        stdout: .File { path: log_path.clone(), append: true },
+        stderr: .MergeStdout,
+        timeout_ns: 0,
+    }
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .File { path: log_path.clone(), append: true },
+        stderr: .MergeStdout,
+        own_group: true,
+        reset_sigpipe: true,
+        detached: true,
+    }
+    let child = std.sys.spawn_io(cmd, opts)?
+    let child_pid = child.pid()
+    let detach_res = child.detach()
+    match move detach_res {
+        .Ok(_) => (),
+        .Err(std.sys.IoDetachError { child: dchild, error: derr }) => {
+            dchild.abort()
+            fail derr
+        }
+    }
+
+    // Wait briefly so the daemon creates its PID file and confirms startup
+    for _ in 0..20 {
+        std.sys.Clock.sleep(std.time.millis(50))
+        if read_daemon_pid(cache_dir) is .Some(p) {
+            if Platform.process_alive(p) {
+                std.sys.Stdio.write_out("litlink daemon started (pid $p, cache=$cache_dir, log=$log_path)\n")?
+                return 0
+            }
+        }
+    }
+    std.sys.Stdio.write_out("litlink daemon launched (pid $child_pid, cache=$cache_dir, log=$log_path)\n")?
+    0
+}
+
+/// Stops an active watcher daemon for `cache_dir`.
+pub fn stop_watch_daemon(cache_dir: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, Platform } fails { std.sys.IoError } {
+    let .Some(pid) = read_daemon_pid(cache_dir.clone()) else {
+        std.sys.Stdio.write_out("litlink daemon is not running for $cache_dir\n")?
+        return 0
+    }
+    if !Platform.process_alive(pid) {
+        let _ = std.sys.Fs.remove(std.path.join(cache_dir.clone(), "daemon.pid")) catch { std.sys.IoError { .. } => () }
+        std.sys.Stdio.write_out("litlink daemon was not running (cleaned stale pid $pid)\n")?
+        return 0
+    }
+    let _ = Platform.terminate_pid(pid)?
+    for _ in 0..60 {
+        if !Platform.process_alive(pid) {
+            std.sys.Stdio.write_out("litlink daemon stopped (pid $pid)\n")?
+            return 0
+        }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+    std.sys.Stdio.eprintln("litlink: sent SIGTERM to pid $pid, still shutting down")
+    1
+}
+
+/// Reports watcher daemon status for `cache_dir`.
+pub fn print_daemon_status(cache_dir: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, Platform } fails { std.sys.IoError } {
+    let log_path = std.path.join(cache_dir.clone(), "daemon.log")
+    if read_daemon_pid(cache_dir.clone()) is .Some(pid) {
+        if Platform.process_alive(pid) {
+            std.sys.Stdio.write_out("running (pid=$pid, cache=$cache_dir, log=$log_path)\n")?
+            return 0
+        }
+        std.sys.Stdio.write_out("stopped (stale pid=$pid, cache=$cache_dir)\n")?
+        return 1
+    }
+    std.sys.Stdio.write_out("stopped (cache=$cache_dir)\n")?
+    1
+}

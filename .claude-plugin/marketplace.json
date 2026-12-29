@@ -1,0 +1,43 @@
+{
+  "name": "litlink",
+  "owner": {
+    "name": "Sebastien Ros",
+    "url": "https://github.com/sebastienros"
+  },
+  "description": "Agent plugin and skill for acquiring and using litlink to deduplicate Git worktree build outputs across macOS, Linux, and Windows.",
+  "homepage": "https://sebastienros.github.io/litlink/",
+  "repository": "https://github.com/sebastienros/litlink",
+  "license": "MIT",
+  "plugins": [
+    {
+      "name": "litlink",
+      "source": "./",
+      "description": "Deduplicate Git worktree build outputs (dotnet build, APFS CoW clones, FSEvents watcher) with the litlink CLI — teaches agents how to acquire, configure, run, and verify litlink caches.",
+      "version": "0.1.0",
+      "author": {
+        "name": "Sebastien Ros",
+        "url": "https://github.com/sebastienros"
+      },
+      "homepage": "https://sebastienros.github.io/litlink/",
+      "repository": "https://github.com/sebastienros/litlink",
+      "license": "MIT",
+      "category": "developer-tools",
+      "keywords": [
+        "litlink",
+        "git",
+        "worktree",
+        "deduplication",
+        "dotnet",
+        "apfs",
+        "cache"
+      ],
+      "tags": [
+        "git",
+        "worktree",
+        "dotnet",
+        "dedup",
+        "cli"
+      ]
+    }
+  ]
+}

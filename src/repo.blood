@@ -1,0 +1,246 @@
+namespace litlink
+
+/// Discovered repository / worktree context for a path.
+pub struct RepoContext {
+    pub is_git: bool
+    pub is_bare: bool
+    /// Canonical absolute path to this worktree root (or start dir if not a git repo).
+    pub worktree_root: str
+    /// Canonical absolute path to the main repo root (parent of common `.git`), or `worktree_root`.
+    pub main_root: str
+    /// Canonical path to this worktree's git dir (`.git` or `.git/worktrees/<name>`).
+    pub git_dir: str
+    /// Canonical path to the shared common `.git` dir.
+    pub common_dir: str
+    /// Stable 16-hex-char identifier derived from canonical `worktree_root`.
+    pub worktree_id: str
+}
+
+/// Computes a stable short ID for a canonical worktree path.
+pub fn compute_worktree_id(canonical_root: str) -> str {
+    let digest = std.hash.blake3(std.bytes.of_str(canonical_root))
+    let full = hex_encode(digest)
+    full[0..16].clone()
+}
+
+/// Resolves a path to its canonical form if possible, falling back to normalized path.
+pub fn canonicalize_or_norm(path: str) -> str needs { std.sys.Fs } {
+    let resolved = std.sys.Fs.resolve(path.clone()) catch {
+        std.sys.IoError { .. } => std.path.normalize(path.clone()),
+    }
+    strip_trailing_slash(resolved)
+}
+
+/// Discovers Git repository & worktree layout starting from `start_path`.
+pub fn discover_repo(start_path: str) -> RepoContext needs { std.sys.Fs } {
+    let resolved_start = canonicalize_or_norm(start_path)
+    let opened: Option<git.Repo> = try {
+        .Some(git.open(resolved_start.clone())?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        git.Error.NotARepo
+        | git.Error.BadGitFile
+        | git.Error.InvalidOid
+        | git.Error.ObjectNotFound
+        | git.Error.AmbiguousPrefix
+        | git.Error.BadObject { .. }
+        | git.Error.BadPack { .. }
+        | git.Error.BadPackIndex { .. }
+        | git.Error.BadDelta { .. }
+        | git.Error.DeltaDepthExceeded
+        | git.Error.DeltaCycle
+        | git.Error.ObjectTooLarge { .. }
+        | git.Error.ChecksumMismatch
+        | git.Error.DecompressFailed
+        | git.Error.RefNotFound
+        | git.Error.BadRef
+        | git.Error.RefLoop
+        | git.Error.BadRevSpec
+        | git.Error.PathNotFound
+        | git.Error.UnsupportedFormat
+        | git.Error.Index { .. } => .None,
+    }
+    let .Some(repo) = opened else {
+        return RepoContext {
+            is_git: false,
+            is_bare: false,
+            worktree_root: resolved_start.clone(),
+            main_root: resolved_start.clone(),
+            git_dir: "",
+            common_dir: "",
+            worktree_id: compute_worktree_id(resolved_start),
+        }
+    }
+    let wt_root = if repo.root.is_empty() {
+        resolved_start.clone()
+    } else {
+        canonicalize_or_norm(repo.root)
+    }
+    let gdir = canonicalize_or_norm(repo.git_dir)
+    let cdir = canonicalize_or_norm(repo.common_dir)
+    let main_root = if cdir.ends_with("/.git") || cdir.ends_with("\\.git") {
+        let p = std.path.parent(cdir.clone()) catch { NotFound => wt_root.clone() }
+        strip_trailing_slash(p)
+    } else if !repo.bare {
+        wt_root.clone()
+    } else {
+        cdir.clone()
+    }
+    RepoContext {
+        is_git: true,
+        is_bare: repo.bare,
+        worktree_root: wt_root.clone(),
+        main_root: main_root,
+        git_dir: gdir,
+        common_dir: cdir,
+        worktree_id: compute_worktree_id(wt_root),
+    }
+}
+
+/// Lists canonical roots of all existing Git worktrees sharing `repo.common_dir`.
+pub fn list_all_worktrees(repo: RepoContext) -> Vec<str> needs { std.sys.Fs } {
+    let seen: Set<str> = Set.new()
+    let roots: Vec<str> = []
+
+    if !repo.is_bare && !repo.main_root.is_empty() {
+        let m = canonicalize_or_norm(repo.main_root)
+        let ok = std.sys.Fs.exists(m.clone()) catch { std.sys.IoError { .. } => false }
+        if ok && seen.insert(m.clone()) {
+            roots.push(m)
+        }
+    }
+    if !repo.worktree_root.is_empty() {
+        let w = canonicalize_or_norm(repo.worktree_root)
+        let ok = std.sys.Fs.exists(w.clone()) catch { std.sys.IoError { .. } => false }
+        if ok && seen.insert(w.clone()) {
+            roots.push(w)
+        }
+    }
+    if !repo.is_git || repo.common_dir.is_empty() {
+        return roots
+    }
+
+    let wt_admin = std.path.join(repo.common_dir, "worktrees")
+    let entries = std.sys.Fs.list(wt_admin.clone()) catch {
+        std.sys.IoError { .. } => return roots,
+    }
+    for entry in entries {
+        if !(entry.kind is .Dir) {
+            continue
+        }
+        let gitdir_file = std.path.join(std.path.join(wt_admin, entry.name), "gitdir")
+        let raw_text = std.sys.Fs.read_text(gitdir_file) catch {
+            std.sys.IoError { .. } => continue,
+            std.Malformed { .. } => continue,
+        }
+        let line = raw_text.trim()
+        if line.is_empty() {
+            continue
+        }
+        let dot_git_path = if is_abs_path(line) {
+            line
+        } else {
+            std.path.join(std.path.join(wt_admin, entry.name), line)
+        }
+        let wt_dir = std.path.parent(dot_git_path) catch { NotFound => continue }
+        let exists = std.sys.Fs.exists(wt_dir.clone()) catch { std.sys.IoError { .. } => false }
+        if !exists {
+            continue
+        }
+        let canon = canonicalize_or_norm(wt_dir)
+        if seen.insert(canon.clone()) {
+            roots.push(canon)
+        }
+    }
+    roots
+}
+
+/// Ensures `pattern` is listed in `<common_dir>/info/exclude` so Git ignores the local cache
+/// without touching the repository's tracked `.gitignore`. Returns `true` if updated.
+pub fn ensure_local_git_exclude(common_dir: str, pattern: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let info_dir = std.path.join(common_dir, "info")
+    std.sys.Fs.make_dir_all(info_dir.clone())?
+    let exclude_path = std.path.join(info_dir, "exclude")
+    let existing = if std.sys.Fs.exists(exclude_path.clone())? {
+        std.sys.Fs.read_text(exclude_path.clone()) catch {
+            std.Malformed { .. } => "",
+            _ => ?,
+        }
+    } else {
+        ""
+    }
+    let trimmed_pat = pattern.trim()
+    for line in existing.lines() {
+        let l = line.trim()
+        if l == trimmed_pat {
+            return false
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(existing.len() + trimmed_pat.len() + 32)
+    out.push_str(existing)
+    if !existing.is_empty() && !existing.ends_with("\n") {
+        out.push_str("\n")
+    }
+    out.push_str("# litlink local file cache\n")
+    out.push_str(trimmed_pat)
+    out.push_str("\n")
+    std.sys.Fs.write_atomic(exclude_path, out.view_of())?
+    true
+}
+
+/// Resolves effective Config for a RepoContext + optional CLI/env overrides.
+pub fn resolve_effective_config(
+    repo: RepoContext,
+    cli_cache: Option<str>,
+    env_cache: Option<str>,
+    home_dir: Option<str>,
+) -> Config needs { std.sys.Fs } fails { ConfigError, std.sys.IoError } {
+    let cfg = Config.default()
+
+    // 1. Main repo .litlink.toml
+    if !repo.main_root.is_empty() {
+        let main_toml = std.path.join(repo.main_root, ".litlink.toml")
+        let _ = load_config_file_if_exists(main_toml, mut cfg)?
+    }
+    // 2. Current worktree .litlink.toml (if distinct from main_root)
+    if repo.worktree_root != repo.main_root && !repo.worktree_root.is_empty() {
+        let wt_toml = std.path.join(repo.worktree_root, ".litlink.toml")
+        let _ = load_config_file_if_exists(wt_toml, mut cfg)?
+    }
+
+    // 3. Determine raw cache_dir (CLI > LITLINK_CACHE > toml > default)
+    let raw_cache: str = if cli_cache is .Some(c) {
+        c
+    } else if env_cache is .Some(e) {
+        e
+    } else if !cfg.cache_dir.is_empty() {
+        cfg.cache_dir.clone()
+    } else if repo.is_git && !repo.main_root.is_empty() {
+        std.path.join(repo.main_root, ".litlink")
+    } else if home_dir is .Some(h) {
+        std.path.join(std.path.join(std.path.join(h, ".cache"), "litlink"), "default")
+    } else {
+        std.path.join(repo.worktree_root, ".litlink")
+    }
+
+    let anchor = if !repo.main_root.is_empty() { repo.main_root.clone() } else { repo.worktree_root.clone() }
+    let resolved_cache = resolve_path_against(anchor, raw_cache)
+
+    // 4. Load cache-level defaults if `<cache>/config.toml` exists, then re-apply repo overrides on top
+    let cache_toml = std.path.join(resolved_cache.clone(), "config.toml")
+    if std.sys.Fs.exists(cache_toml.clone())? {
+        let merged = Config.default()
+        let _ = load_config_file_if_exists(cache_toml, mut merged)?
+        if !repo.main_root.is_empty() {
+            let _ = load_config_file_if_exists(std.path.join(repo.main_root, ".litlink.toml"), mut merged)?
+        }
+        if repo.worktree_root != repo.main_root && !repo.worktree_root.is_empty() {
+            let _ = load_config_file_if_exists(std.path.join(repo.worktree_root, ".litlink.toml"), mut merged)?
+        }
+        merged.cache_dir = resolved_cache
+        return merged
+    }
+
+    cfg.cache_dir = resolved_cache
+    cfg
+}

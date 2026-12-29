@@ -1,0 +1,62 @@
+namespace litlink
+
+/// Synchronously scans and deduplicates a single worktree using `walk.Walk`.
+/// Prunes `.git/` and `<cache_dir>`, respects `FileFilter`, retries transient busy/writer races
+/// with exponential backoff, and saves the updated `StateIndex`.
+pub fn sync_worktree(
+    mut eng: WorktreeEngine,
+) -> DedupStats needs { std.sys.Fs, std.sys.Clock, Platform } fails { std.sys.IoError } {
+    let _ = eng.filter.reload_tracked_if_changed()
+
+    let roots: Vec<std.path.OsPath> = []
+    roots.push(std.path.OsPath.from_str(eng.repo.worktree_root.clone()))
+
+    // Exclude `.litlink.tmp.*` and `.litlink.probe.*`; we also skip cache_dir below.
+    let excludes: Vec<walk.Glob> = []
+    excludes.push(walk.Glob.parse(".litlink.tmp.*"))
+    excludes.push(walk.Glob.parse(".litlink.probe.*"))
+
+    // `no_ignore: true` and `hidden: true` are CRITICAL because build artifacts live in
+    // gitignored directories like `bin/`, `obj/`, `.artifacts/`, `node_modules/`, etc.!
+    let opts = walk.Options {
+        roots: roots,
+        hidden: true,
+        no_ignore: true,
+        gitignore: .Never,
+        enter_git: false,
+        sorted: false,
+        excludes: excludes,
+    }
+    let walker = walk.Walk.new(move opts)
+
+    let retry_paths: Vec<str> = []
+    let clean_cache = strip_trailing_slash(eng.cfg.cache_dir)
+
+    loop {
+        let .Some(entry) = walker.next() else { break }
+        if !(entry.kind is .File) {
+            continue
+        }
+        let abs_path = entry.path.to_str() catch {
+            std.Malformed { .. } => continue,
+        }
+        if is_path_within(abs_path, clean_cache) {
+            continue
+        }
+        let disp = eng.process_path(abs_path.clone())
+        match disp {
+            .Done => (),
+            .RetryBusy | .RetryModified => {
+                retry_paths.push(abs_path)
+            }
+        }
+    }
+
+    // Drain deferred/contended paths with exponential backoff
+    for p in retry_paths {
+        eng.process_with_retries(p)
+    }
+
+    eng.flush()?
+    eng.stats
+}

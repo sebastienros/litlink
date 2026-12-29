@@ -1,0 +1,99 @@
+---
+title: CLI reference
+description: Complete reference for every litlink subcommand and flag.
+---
+
+```text
+litlink <command> [options]
+```
+
+## `litlink init`
+
+Initializes a local repo cache (default `<main-repo>/.litlink`), appends `/.litlink/` to `<common_dir>/info/exclude`, registers the current worktree, and probes filesystem CoW support.
+
+```sh
+litlink init [dir] [--cache <dir>] [--mode auto|clone|hardlink|symlink] [--min-size 32KB] [--settle-ms 300] [--all-files] [--write-config]
+```
+
+- `--write-config`: Writes `.litlink.toml` into the main repository root (automatically written when `--cache` is explicitly specified).
+
+## `litlink cache`
+
+Creates or inspects standalone custom caches.
+
+```sh
+litlink cache create <dir> [--mode auto|clone|hardlink|symlink] [--min-size 32KB] [--all-files]
+litlink cache info [--cache <dir>] [--json]
+```
+
+## `litlink sync`
+
+Scans one or more worktrees on demand (including hidden and gitignored directories like `bin/` and `obj/`, while pruning `.git/` and `<cache_dir>`) and deduplicates eligible files.
+
+```sh
+litlink sync [path...] [--cache <dir>] [--mode <mode>] [--min-size <size>] [--all-files] [--all-worktrees] [--dry-run] [--json] [--quiet]
+```
+
+Alias: `litlink dedup`.
+
+## `litlink watch`
+
+Runs the native OS recursive filesystem watcher (`FSEvents` on macOS, `inotify` on Linux, `ReadDirectoryChangesExW` on Windows).
+
+```sh
+# Foreground watcher across all worktrees
+litlink watch --all-worktrees
+
+# Detached background daemon
+litlink watch --all-worktrees --daemon
+litlink watch --status
+litlink watch --stop
+```
+
+Options:
+- `--all-worktrees`: Watches all existing linked worktrees plus `<common_dir>/worktrees/` to auto-attach newly created worktrees.
+- `--no-initial-sync`: Skip the initial deduplication pass at startup.
+- `--settle-ms <duration>`: Quiet delay before hashing/swapping a modified file (default `300ms`).
+- `--daemon`: Detach into a background process with exclusive `<cache>/daemon.lock`, PID file `<cache>/daemon.pid`, and log `<cache>/daemon.log`.
+- `--status`: Prints daemon running state, PID, cache path, and log path (exit `0` if running, `1` if stopped).
+- `--stop`: Sends `SIGTERM` to the active daemon and waits for clean shutdown and `StateIndex` flush.
+
+## `litlink run`
+
+Wraps a command with live FSEvents interception during execution and a guaranteed final flush/dedup pass on exit. Exits with the wrapped command's exact exit code.
+
+```sh
+litlink run [--cache <dir>] [--mode <mode>] [--min-size <size>] [--after-only] [--quiet] -- <command> [args...]
+```
+
+- `--after-only`: Buffers dirty paths during execution and performs all deduplication only after `<command>` exits.
+
+## `litlink stats`
+
+Reports cache blob count, physical storage used, live worktrees, total logical bytes deduplicated, and estimated disk space saved.
+
+```sh
+litlink stats [--cache <dir>] [--json]
+```
+
+Alias: `litlink status`.
+
+## `litlink verify`
+
+Re-hashes every blob in `<cache>/blobs/` with BLAKE3 to detect corruption, and verifies that registered worktree files share physical storage with their cache blobs (`F_LOG2PHYS` on APFS, inode match for hardlinks, target match for symlinks).
+
+```sh
+litlink verify [--cache <dir>]
+```
+
+Exits with `1` if any blob is corrupt.
+
+## `litlink gc`
+
+Prunes deleted worktrees from `worktrees.toml` and removes unreferenced blobs from `<cache>/blobs/` (plus stale `tmp/` staging files).
+
+```sh
+litlink gc [--cache <dir>] [--max-age 0ms] [--dry-run]
+```
+
+- `--max-age <duration>`: Preserve recently created unreferenced blobs younger than this grace window (e.g. `7d`, `24h`).

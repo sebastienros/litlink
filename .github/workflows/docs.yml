@@ -1,0 +1,59 @@
+name: Documentation
+
+# Builds docs/ with sebastienros/bouze and deploys to GitHub Pages.
+
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - 'docs/**'
+      - '.github/workflows/docs.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install Bouze
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl -fsSL https://github.com/sebastienros/bouze/releases/download/v0.2.0/install.sh \
+            | sh -s -- --version 0.2.0 --no-modify-path
+          echo "$HOME/.bouze/bin" >> "$GITHUB_PATH"
+
+      - name: Build documentation site with Bouze
+        shell: bash
+        run: |
+          bouze --version
+          bouze -s docs --no-cache --plain
+
+      - uses: actions/configure-pages@v5
+
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: docs/_site/litlink
+
+  deploy:
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-24.04
+    needs: build
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

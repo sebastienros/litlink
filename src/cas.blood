@@ -1,0 +1,459 @@
+namespace litlink
+
+pub const HASH_CHUNK_BYTES: u64 = 131_072u64
+
+/// Registered worktree entry stored in `<cache>/worktrees.toml`.
+pub struct RegisteredWorktree {
+    pub id: str
+    pub root: str
+}
+
+/// Returns the sharded blob path `<cache>/blobs/<xx>/<hash64>`.
+pub fn cas_blob_path(cache_dir: str, hash_hex: str) -> str {
+    let shard = if hash_hex.len() >= 2 { hash_hex[0..2].clone() } else { "00" }
+    std.path.join(std.path.join(std.path.join(cache_dir, "blobs"), shard), hash_hex)
+}
+
+/// Returns the state index path `<cache>/state/<wt_id>.idx`.
+pub fn cas_state_index_path(cache_dir: str, worktree_id: str) -> str {
+    std.path.join(std.path.join(cache_dir, "state"), "$worktree_id.idx")
+}
+
+/// Initializes a cache directory structure (`blobs/`, `tmp/`, `state/`, `config.toml`)
+/// and cleans any stale staging files left in `tmp/`.
+pub fn cas_init(cache_dir: str, cfg: Config) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.join(cache_dir.clone(), "blobs"))?
+    std.sys.Fs.make_dir_all(std.path.join(cache_dir.clone(), "tmp"))?
+    std.sys.Fs.make_dir_all(std.path.join(cache_dir.clone(), "state"))?
+
+    let cfg_path = std.path.join(cache_dir.clone(), "config.toml")
+    if !std.sys.Fs.exists(cfg_path.clone())? {
+        let mut_cfg = cfg.clone()
+        mut_cfg.cache_dir = ""
+        let text = render_config_toml(mut_cfg)
+        std.sys.Fs.write_atomic(cfg_path, std.bytes.of_str(text))?
+    }
+    cas_clean_tmp(cache_dir)
+}
+
+/// Best-effort file removal (ignores NotFound and cleanup errors).
+pub fn remove_quiet(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.remove(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// Best-effort cleanup of leftover temp files in `<cache>/tmp/`.
+pub fn cas_clean_tmp(cache_dir: str) needs { std.sys.Fs } {
+    let tmp_dir = std.path.join(cache_dir, "tmp")
+    let entries = std.sys.Fs.list(tmp_dir) catch {
+        std.sys.IoError { .. } => return,
+    }
+    for e in entries {
+        if e.kind is .File || e.kind is .Symlink {
+            let p = std.path.join(tmp_dir, e.name)
+            let _ = remove_quiet(p)
+        }
+    }
+}
+
+/// Streams an already-open file descriptor through BLAKE3 in fixed 128 KiB chunks.
+/// Uses constant memory regardless of file size.
+pub fn cas_hash_fd(fd: std.os.Fd) -> (str, u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let hasher = std.hash.Blake3.new()
+    let buf = std.bytes.Bytes.with_capacity(HASH_CHUNK_BYTES)
+    let total: u64 = 0
+    loop {
+        buf.clear()
+        let n = std.sys.Fs.read_at(fd, total, HASH_CHUNK_BYTES, mut buf)?
+        if n == 0 {
+            break
+        }
+        hasher.update(buf.view_of())
+        total += n
+    }
+    let digest = hasher.finish()
+    (hex_encode(digest), total)
+}
+
+/// Copies all bytes from `src_fd` into a new file at `dst_path` using fixed 128 KiB chunks.
+priv fn copy_fd_to_new_file(src_fd: std.os.Fd, dst_path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dst_fd = std.sys.Fs.open(dst_path.clone(), .CreateNew)?
+    defer std.sys.Fs.close_quiet(move dst_fd)
+
+    let buf = std.bytes.Bytes.with_capacity(HASH_CHUNK_BYTES)
+    let off: u64 = 0
+    loop {
+        buf.clear()
+        let n = std.sys.Fs.read_at(src_fd, off, HASH_CHUNK_BYTES, mut buf)?
+        if n == 0 {
+            break
+        }
+        std.sys.Fs.write_all(dst_fd, buf.view_of())?
+        off += n
+    }
+}
+
+/// Atomically ingests the file open as `src_fd` into `<cache>/blobs/<xx>/<hash>`.
+/// When `prefer_clone` is true, attempts zero-copy CoW cloning (`fclonefileat`) first, falling
+/// back to streaming copy when cross-volume or unsupported.
+/// Returns `true` if the blob was cloned CoW from `src_fd` (so `src_fd` already shares extents!),
+/// or `false` if copied or already existed.
+pub fn cas_ingest_from_fd(
+    cache_dir: str,
+    src_fd: std.os.Fd,
+    hash_hex: str,
+    prefer_clone: bool,
+    mut seq: u64,
+) -> bool needs { std.sys.Fs, Platform } fails { std.sys.IoError } {
+    let dest = cas_blob_path(cache_dir.clone(), hash_hex.clone())
+    if std.sys.Fs.exists(dest.clone())? {
+        return false
+    }
+
+    let shard_dir = std.path.parent(dest.clone()) catch { NotFound => cache_dir.clone() }
+    std.sys.Fs.make_dir_all(shard_dir)?
+    let tmp_dir = std.path.join(cache_dir.clone(), "tmp")
+    std.sys.Fs.make_dir_all(tmp_dir.clone())?
+
+    seq += 1
+    let pid = Platform.current_pid()
+    let stage = std.path.join(tmp_dir, "ingest-$pid-$seq")
+    let _ = remove_quiet(stage)
+    errdefer {
+        let _ = remove_quiet(stage)
+    }
+
+    let cloned = if prefer_clone {
+        Platform.clone_fd_to_path(src_fd, stage)?
+    } else {
+        false
+    }
+    if !cloned {
+        copy_fd_to_new_file(src_fd, stage)?
+    }
+
+    // Mark CAS blob read-only (0444) so it is immutable across all worktrees.
+    let _ = try { Platform.set_mode(stage, 0o444u32)?; true } catch {
+        std.sys.IoError { .. } => false,
+    }
+
+    // Publish atomically; if another process won the race, clean up our stage cleanly.
+    if std.sys.Fs.exists(dest)? {
+        let _ = remove_quiet(stage)
+        return false
+    }
+    std.sys.Fs.rename(stage, dest)?
+    cloned
+}
+
+/// Reads `<cache>/worktrees.toml` registry of worktrees using this cache.
+pub fn cas_list_worktrees(cache_dir: str) -> Vec<RegisteredWorktree> needs { std.sys.Fs } {
+    let out: Vec<RegisteredWorktree> = []
+    let reg_path = std.path.join(cache_dir, "worktrees.toml")
+    let text = std.sys.Fs.read_text(reg_path) catch {
+        std.sys.IoError { .. } => return out,
+        std.Malformed { .. } => return out,
+    }
+    for line in text.lines() {
+        let l = line.trim()
+        if l.is_empty() || l.starts_with("#") {
+            continue
+        }
+        let parts = l.split("\t")
+        if parts.len() >= 2 {
+            out.push(RegisteredWorktree {
+                id: parts[0].clone(),
+                root: parts[1].clone(),
+            })
+        }
+    }
+    out
+}
+
+/// Idempotently registers a worktree `(id, canonical_root)` in `<cache>/worktrees.toml`.
+pub fn cas_register_worktree(cache_dir: str, id: str, root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let existing = cas_list_worktrees(cache_dir.clone())
+    let found = false
+    for wt in existing {
+        if wt.id == id && wt.root == root {
+            found = true
+            break
+        }
+    }
+    if found {
+        return
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("# litlink registered worktrees (id<TAB>root)\n")
+    for wt in existing {
+        if wt.id != id {
+            out.push_str(wt.id)
+            out.push_byte('\t')
+            out.push_str(wt.root)
+            out.push_byte('\n')
+        }
+    }
+    out.push_str(id)
+    out.push_byte('\t')
+    out.push_str(root)
+    out.push_byte('\n')
+    let reg_path = std.path.join(cache_dir, "worktrees.toml")
+    std.sys.Fs.write_atomic(reg_path, out.view_of())?
+}
+
+/// Summary of all blobs physically stored inside `<cache>/blobs/`.
+@derive(Copy, Eq)
+pub struct CasInventory {
+    pub blob_count: u64 = 0
+    pub physical_bytes: u64 = 0
+}
+
+pub fn cas_inventory(cache_dir: str) -> CasInventory needs { std.sys.Fs } {
+    let inv = CasInventory {}
+    let blobs_dir = std.path.join(cache_dir, "blobs")
+    let shards = std.sys.Fs.list(blobs_dir) catch {
+        std.sys.IoError { .. } => return inv,
+    }
+    for shard in shards {
+        if !(shard.kind is .Dir) {
+            continue
+        }
+        let sdir = std.path.join(blobs_dir, shard.name)
+        let files = std.sys.Fs.list(sdir) catch {
+            std.sys.IoError { .. } => continue,
+        }
+        for f in files {
+            if !(f.kind is .File) {
+                continue
+            }
+            let p = std.path.join(sdir, f.name)
+            let st = std.sys.Fs.lstat(p) catch {
+                std.sys.IoError { .. } => continue,
+            }
+            inv.blob_count += 1
+            inv.physical_bytes += st.len
+        }
+    }
+    inv
+}
+
+/// Integrity verification result for `litlink verify`.
+pub struct VerifyReport {
+    pub blobs_checked: u64 = 0
+    pub blobs_ok: u64 = 0
+    pub blobs_corrupt: u64 = 0
+    pub bytes_verified: u64 = 0
+    pub corrupt_hashes: Vec<str> = []
+    pub worktree_links_checked: u64 = 0
+    pub worktree_extents_shared: u64 = 0
+}
+
+/// Verifies every blob in `<cache>/blobs/` matches its BLAKE3 filename digest, and optionally
+/// checks physical block sharing (`F_LOG2PHYS` on macOS APFS) for registered worktrees.
+pub fn cas_verify(cache_dir: str) -> VerifyReport needs { std.sys.Fs, Platform } {
+    let rep = VerifyReport {}
+    let blobs_dir = std.path.join(cache_dir, "blobs")
+    let shards = std.sys.Fs.list(blobs_dir) catch {
+        std.sys.IoError { .. } => return rep,
+    }
+    for shard in shards {
+        if !(shard.kind is .Dir) {
+            continue
+        }
+        let sdir = std.path.join(blobs_dir, shard.name)
+        let files = std.sys.Fs.list(sdir) catch {
+            std.sys.IoError { .. } => continue,
+        }
+        for f in files {
+            if !(f.kind is .File) {
+                continue
+            }
+            let p = std.path.join(sdir, f.name)
+            rep.blobs_checked += 1
+            let fd_opt: Option<std.os.Fd> = try {
+                .Some(std.sys.Fs.open(p, .ReadNonBlockNoFollow)?)
+            } catch {
+                std.sys.IoError { .. } => .None,
+            }
+            let .Some(fd) = fd_opt else {
+                rep.blobs_corrupt += 1
+                rep.corrupt_hashes.push(f.name.clone())
+                continue
+            }
+            let res: Option<(str, u64)> = try {
+                .Some(cas_hash_fd(fd)?)
+            } catch {
+                std.sys.IoError { .. } => .None,
+            }
+            std.sys.Fs.close_quiet(move fd)
+            let .Some((actual, nbytes)) = res else {
+                rep.blobs_corrupt += 1
+                rep.corrupt_hashes.push(f.name.clone())
+                continue
+            }
+            if actual == f.name {
+                rep.blobs_ok += 1
+                rep.bytes_verified += nbytes
+            } else {
+                rep.blobs_corrupt += 1
+                rep.corrupt_hashes.push(f.name.clone())
+            }
+        }
+    }
+
+    // Verify worktree physical extent / inode / symlink sharing against blobs
+    let worktrees = cas_list_worktrees(cache_dir)
+    for wt in worktrees {
+        let wt_exists = std.sys.Fs.exists(wt.root) catch { std.sys.IoError { .. } => false }
+        if !wt_exists {
+            continue
+        }
+        let idx = StateIndex.load(cas_state_index_path(cache_dir, wt.id))
+        let keys = idx.entries.keys_view()
+        for i in 0..keys.len() {
+            let rel = keys[i]
+            let .Some(e) = idx.entries.get_view(rel) else { continue }
+            let abs = std.path.join(wt.root, rel)
+            let bpath = cas_blob_path(cache_dir, e.hash)
+            let wt_st = std.sys.Fs.lstat(abs) catch { std.sys.IoError { .. } => continue }
+            let b_st = std.sys.Fs.lstat(bpath) catch { std.sys.IoError { .. } => continue }
+            rep.worktree_links_checked += 1
+            if wt_st.kind is .Symlink {
+                let target_opt: Option<str> = try { .Some(std.sys.Fs.read_link(abs)?) } catch { std.sys.IoError { .. } => .None }
+                if target_opt is .Some(target) && target == bpath {
+                    rep.worktree_extents_shared += 1
+                }
+            } else if wt_st.dev == b_st.dev && wt_st.inode == b_st.inode && wt_st.inode != 0 {
+                // Hardlink
+                rep.worktree_extents_shared += 1
+            } else if wt_st.kind is .File {
+                // APFS CoW clone check via F_LOG2PHYS
+                let wt_off = query_file_phys_offset(abs)
+                let b_off = query_file_phys_offset(bpath)
+                if wt_off is .Some(a) && b_off is .Some(b) && a == b && a != 0 {
+                    rep.worktree_extents_shared += 1
+                }
+            }
+        }
+    }
+    rep
+}
+
+/// Queries physical device offset of a file (macOS APFS `F_LOG2PHYS`).
+pub fn query_file_phys_offset(path: str) -> Option<u64> needs { std.sys.Fs, Platform } {
+    let fd_opt: Option<std.os.Fd> = try {
+        .Some(std.sys.Fs.open(path, .ReadNonBlockNoFollow)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(fd) = fd_opt else { return .None }
+    let off = Platform.physical_offset(fd)
+    std.sys.Fs.close_quiet(move fd)
+    off
+}
+
+/// Garbage collection summary for `litlink gc`.
+@derive(Copy, Eq)
+pub struct GcReport {
+    pub live_worktrees: u64 = 0
+    pub pruned_worktrees: u64 = 0
+    pub kept_blobs: u64 = 0
+    pub removed_blobs: u64 = 0
+    pub bytes_reclaimed: u64 = 0
+}
+
+/// Garbage collects unreferenced CAS blobs older than `max_age_ms` and prunes deleted worktrees.
+pub fn cas_gc(
+    cache_dir: str,
+    max_age_ms: u64,
+    dry_run: bool,
+) -> GcReport needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let rep = GcReport {}
+    let live_hashes: Set<str> = Set.new()
+    let registered = cas_list_worktrees(cache_dir)
+    let kept_wts: Vec<RegisteredWorktree> = []
+
+    for wt in registered {
+        let wt_exists = std.sys.Fs.exists(wt.root) catch { std.sys.IoError { .. } => false }
+        let idx_path = cas_state_index_path(cache_dir, wt.id)
+        if !wt_exists {
+            rep.pruned_worktrees += 1
+            if !dry_run {
+                let _ = remove_quiet(idx_path)
+            }
+            continue
+        }
+        rep.live_worktrees += 1
+        kept_wts.push(RegisteredWorktree { id: wt.id.clone(), root: wt.root.clone() })
+        let idx = StateIndex.load(idx_path)
+        let keys = idx.entries.keys_view()
+        for i in 0..keys.len() {
+            let rel = keys[i]
+            let .Some(e) = idx.entries.get_view(rel) else { continue }
+            let abs = std.path.join(wt.root, rel)
+            let exists = std.sys.Fs.exists(abs) catch { std.sys.IoError { .. } => false }
+            if exists {
+                let _ = live_hashes.insert(e.hash.clone())
+            }
+        }
+    }
+
+    if !dry_run && rep.pruned_worktrees > 0 {
+        let out = std.bytes.Bytes.new()
+        out.push_str("# litlink registered worktrees (id<TAB>root)\n")
+        for wt in kept_wts {
+            out.push_str(wt.id)
+            out.push_byte('\t')
+            out.push_str(wt.root)
+            out.push_byte('\n')
+        }
+        std.sys.Fs.write_atomic(std.path.join(cache_dir, "worktrees.toml"), out.view_of())?
+    }
+
+    let now_wall = std.sys.Clock.wall()
+    let max_age_ns: i64 = (max_age_ms * 1_000_000).to_i64()
+
+    let blobs_dir = std.path.join(cache_dir, "blobs")
+    let shards = std.sys.Fs.list(blobs_dir) catch {
+        std.sys.IoError { .. } => return rep,
+    }
+    for shard in shards {
+        if !(shard.kind is .Dir) {
+            continue
+        }
+        let sdir = std.path.join(blobs_dir, shard.name)
+        let files = std.sys.Fs.list(sdir) catch {
+            std.sys.IoError { .. } => continue,
+        }
+        for f in files {
+            if !(f.kind is .File) {
+                continue
+            }
+            if live_hashes.contains(f.name) {
+                rep.kept_blobs += 1
+                continue
+            }
+            let p = std.path.join(sdir, f.name)
+            let st = std.sys.Fs.lstat(p) catch {
+                std.sys.IoError { .. } => continue,
+            }
+            if max_age_ns > 0 && now_wall.ns > st.modified.ns && (now_wall.ns - st.modified.ns) < max_age_ns {
+                rep.kept_blobs += 1
+                continue
+            }
+            rep.removed_blobs += 1
+            rep.bytes_reclaimed += st.len
+            if !dry_run {
+                let _ = remove_quiet(p)
+            }
+        }
+    }
+    if !dry_run {
+        cas_clean_tmp(cache_dir)
+    }
+    rep
+}

@@ -1,0 +1,209 @@
+namespace litlink
+
+/// Runs a wrapped command (e.g. `litlink run -- dotnet build`) with transparent FSEvents
+/// interception during execution and a guaranteed final flush/dedup pass on exit.
+/// Returns the exact exit status code of the wrapped command.
+pub fn run_wrapped_command(
+    repo: RepoContext,
+    cfg: Config,
+    cmd_args: Vec<str>,
+    after_only: bool,
+    quiet: bool,
+) -> u8 needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.Stdio,
+    std.os.Libc,
+    Platform,
+} fails { std.sys.IoError } {
+    if cmd_args.is_empty() {
+        std.sys.Stdio.eprintln("litlink run: missing command after '--'")
+        return 2
+    }
+
+    let eng = WorktreeEngine.open(repo.clone(), cfg.clone(), false)?
+
+    // Attach recursive watcher BEFORE spawning the child so zero created files are missed!
+    let watch_roots: Vec<str> = [repo.worktree_root.clone()]
+    let wcfg = make_watch_config(watch_roots.view_of(), cfg.cache_dir.clone())
+    let watcher = watch.Watch.open(move wcfg)?
+    defer watcher.close()
+    let _ = watcher.attach(repo.worktree_root.clone())
+
+    // Build child command inheriting stdin/stdout/stderr transparently
+    let program = cmd_args[0].clone()
+    let child_args: Vec<str> = []
+    for i in 1..cmd_args.len() {
+        child_args.push(cmd_args[i].clone())
+    }
+    let cmd = std.sys.Command {
+        program: program,
+        args: child_args,
+        cwd: "",
+        stdout: .Inherit,
+        stderr: .Inherit,
+        timeout_ns: 0,
+    }
+    let spawn_opts = std.sys.SpawnOptions {
+        stdin: .Inherit,
+        stdout: .Inherit,
+        stderr: .Inherit,
+        own_group: false,
+        reset_sigpipe: true,
+        detached: false,
+    }
+    let child = std.sys.spawn_io(cmd, spawn_opts)?
+
+    let pending: Map<str, PendingItem> = Map.new()
+    let batch: Vec<watch.Event> = []
+    let overflows: Vec<watch.Overflow> = []
+    let had_overflow = false
+    let settle_ns: u64 = cfg.settle_ms * 1_000_000
+
+    let exit_opt: Option<std.sys.Exit> = .None
+    loop {
+        // Check if child exited
+        let maybe_exit = child.try_wait() catch {
+            std.sys.IoError { .. } => .None,
+        }
+        if maybe_exit is .Some(ex) {
+            exit_opt = .Some(ex)
+            break
+        }
+
+        // Collect FSEvents while child is running
+        batch.clear()
+        let _ = watcher.next_batch(mut batch, 50) catch {
+            std.sys.IoError { .. } => 0,
+        }
+        overflows.clear()
+        if watcher.take_overflow(mut overflows) > 0 {
+            had_overflow = true
+        }
+
+        let now_ns = std.sys.Clock.now()
+        for ev in batch {
+            let p = ev.path.clone()
+            if relative_to_root(repo.worktree_root, p.clone()) is .Some(rel) {
+                if eng.filter.is_internal_path(p.clone(), rel.clone()) {
+                    continue
+                }
+                if ev.kind is .Delete {
+                    eng.index.remove(rel)
+                    let _ = pending.remove(p)
+                } else {
+                    pending.insert(p, PendingItem {
+                        due_ns: now_ns + settle_ns,
+                        attempts: 0,
+                    })
+                }
+            }
+        }
+
+        // Live concurrent deduplication of settled files while the command runs
+        if !after_only && !pending.is_empty() {
+            let ready_paths: Vec<str> = []
+            let ready_attempts: Vec<u64> = []
+            let keys = pending.keys_view()
+            for i in 0..keys.len() {
+                let k = keys[i]
+                if pending.get_view(k) is .Some(item) {
+                    if item.due_ns <= now_ns {
+                        ready_paths.push(k.clone())
+                        ready_attempts.push(item.attempts)
+                    }
+                }
+            }
+            for i in 0..ready_paths.len() {
+                let p = ready_paths[i].clone()
+                let attempts = ready_attempts[i]
+                let _ = pending.remove(p.clone())
+                let disp = eng.process_path(p.clone())
+                match disp {
+                    .Done => (),
+                    .RetryBusy | .RetryModified => {
+                        if attempts < cfg.max_retries {
+                            eng.stats.retries += 1
+                            let backoff_ns = retry_backoff_ms(attempts) * 1_000_000
+                            pending.insert(p, PendingItem {
+                                due_ns: now_ns + backoff_ns,
+                                attempts: attempts + 1,
+                            })
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Consume linear child handle cleanly
+    let final_exit = match exit_opt {
+        .Some(ex) => {
+            let _ = child.close_exit() catch { std.sys.IoError { .. } => ex }
+            ex
+        }
+        .None => child.wait()?,
+    }
+
+    // Drain any final FSEvents emitted just as the child closed its outputs
+    for _ in 0..3 {
+        batch.clear()
+        let n = watcher.next_batch(mut batch, 80) catch {
+            std.sys.IoError { .. } => 0,
+        }
+        overflows.clear()
+        if watcher.take_overflow(mut overflows) > 0 {
+            had_overflow = true
+        }
+        for ev in batch {
+            let p = ev.path.clone()
+            if relative_to_root(repo.worktree_root, p.clone()) is .Some(rel) {
+                if eng.filter.is_internal_path(p.clone(), rel.clone()) {
+                    continue
+                }
+                if ev.kind is .Delete {
+                    eng.index.remove(rel)
+                    let _ = pending.remove(p)
+                } else {
+                    pending.insert(p, PendingItem { due_ns: 0, attempts: 0 })
+                }
+            }
+        }
+        if n == 0 {
+            break
+        }
+    }
+
+    // Reload tracked index in case the command was a git command
+    let _ = eng.filter.reload_tracked_if_changed()
+
+    // Final sweep of all remaining pending paths (or full sync on kernel overflow)
+    if had_overflow {
+        let _ = sync_worktree(mut eng)?
+    } else {
+        let final_paths: Vec<str> = []
+        let keys = pending.keys_view()
+        for i in 0..keys.len() {
+            final_paths.push(keys[i].clone())
+        }
+        for p in final_paths {
+            eng.process_with_retries(p)
+        }
+        eng.flush()?
+    }
+
+    if !quiet {
+        std.sys.Stdio.eprintln(
+            "litlink: [mode=${eng.effective_mode.as_str()}] deduplicated=${eng.stats.deduplicated} (saved ${format_bytes(eng.stats.bytes_saved)}), cached_new=${eng.stats.cached_new} (${format_bytes(eng.stats.bytes_cached_new)}), retries=${eng.stats.retries}, busy_skipped=${eng.stats.deferred_busy}"
+        )
+    }
+
+    match final_exit {
+        .Code { code } => code,
+        .Signal { number } => {
+            if number < 128 { 128u8 + number } else { 255u8 }
+        }
+        .Unknown => 1u8,
+    }
+}

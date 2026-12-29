@@ -1,0 +1,75 @@
+namespace litlink
+
+test "dedup_single_file replaces identical files with symlinks and suppresses re-work via StateIndex" {
+    provide { std.sys.MemFs, Platform.Virtual } {
+        let cfg = Config.default()
+        cas_init("/cache", cfg)?
+        std.sys.Fs.make_dir_all("/wt1/bin")?
+        std.sys.Fs.make_dir_all("/wt2/bin")?
+
+        let payload = std.bytes.of_str("shared-dotnet-assembly-contents-0123456789")
+        std.sys.Fs.write("/wt1/bin/Lib.dll", payload.clone())?
+        std.sys.Fs.write("/wt2/bin/Lib.dll", payload.clone())?
+
+        let idx1 = StateIndex.new("/cache/state/wt1.idx")
+        let idx2 = StateIndex.new("/cache/state/wt2.idx")
+        let seq: u64 = 0
+
+        let r1 = dedup_single_file("/wt1/bin/Lib.dll", "bin/Lib.dll", "/cache", .Symlink, mut idx1, mut seq, false)
+        assert r1 is .Deduplicated { .. }
+        let st1 = std.sys.Fs.lstat("/wt1/bin/Lib.dll")?
+        assert st1.kind is .Symlink
+
+        // Worktree 2 hits existing CAS blob and replaces atomically
+        let r2 = dedup_single_file("/wt2/bin/Lib.dll", "bin/Lib.dll", "/cache", .Symlink, mut idx2, mut seq, false)
+        assert r2 is .Deduplicated { .. }
+        let st2 = std.sys.Fs.lstat("/wt2/bin/Lib.dll")?
+        assert st2.kind is .Symlink
+
+        // Both symlinks resolve to the same CAS blob
+        let t1 = std.sys.Fs.read_link("/wt1/bin/Lib.dll")?
+        let t2 = std.sys.Fs.read_link("/wt2/bin/Lib.dll")?
+        assert t1 == t2
+        assert t1.starts_with("/cache/blobs/")
+
+        // Second pass returns SkippedNotRegular (symlink already replaced) and leaves zero temp files
+        let r2_again = dedup_single_file("/wt2/bin/Lib.dll", "bin/Lib.dll", "/cache", .Symlink, mut idx2, mut seq, false)
+        assert r2_again == .SkippedNotRegular
+
+        let entries = std.sys.Fs.list("/wt2/bin")?
+        assert entries.len() == 1
+    }
+}
+
+test "dedup_single_file hardlink mode shares inode across worktrees and skips repeat pass" {
+    provide { std.sys.MemFs, Platform.Virtual } {
+        let cfg = Config.default()
+        cas_init("/cache", cfg)?
+        std.sys.Fs.make_dir_all("/wt1/obj")?
+        std.sys.Fs.make_dir_all("/wt2/obj")?
+
+        let payload = std.bytes.of_str("shared-intermediate-obj-bytes-abcdef")
+        std.sys.Fs.write("/wt1/obj/App.dll", payload.clone())?
+        std.sys.Fs.write("/wt2/obj/App.dll", payload.clone())?
+
+        let idx1 = StateIndex.new("/cache/state/wt1.idx")
+        let idx2 = StateIndex.new("/cache/state/wt2.idx")
+        let seq: u64 = 0
+
+        let r1 = dedup_single_file("/wt1/obj/App.dll", "obj/App.dll", "/cache", .Hardlink, mut idx1, mut seq, false)
+        assert r1 is .Deduplicated { .. }
+
+        let r2 = dedup_single_file("/wt2/obj/App.dll", "obj/App.dll", "/cache", .Hardlink, mut idx2, mut seq, false)
+        assert r2 is .Deduplicated { .. }
+
+        let st1 = std.sys.Fs.lstat("/wt1/obj/App.dll")?
+        let st2 = std.sys.Fs.lstat("/wt2/obj/App.dll")?
+        assert st1.kind is .File
+        assert st2.kind is .File
+        assert st1.inode == st2.inode
+
+        // Repeat pass hits StateIndex O(1) skip
+        let r2_repeat = dedup_single_file("/wt2/obj/App.dll", "obj/App.dll", "/cache", .Hardlink, mut idx2, mut seq, false)
+        assert r2_repeat == .AlreadyDeduped
+    }
+}

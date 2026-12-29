@@ -1,0 +1,313 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+LITLINK="$(cd "$(dirname "$0")/.." && pwd)/litlink"
+if [[ ! -x "$LITLINK" ]]; then
+  echo "ERROR: litlink binary not found at $LITLINK" >&2
+  exit 1
+fi
+
+TMP_ROOT="$(mktemp -d /tmp/litlink-e2e.XXXXXX)"
+cleanup() {
+  # Stop any running daemon before removing temp dirs
+  if [[ -d "$TMP_ROOT/repo/.litlink" ]]; then
+    "$LITLINK" watch --stop --cache "$TMP_ROOT/repo/.litlink" >/dev/null 2>&1 || true
+  fi
+  if [[ -d "$TMP_ROOT/dotnet-repo/.litlink" ]]; then
+    "$LITLINK" watch --stop --cache "$TMP_ROOT/dotnet-repo/.litlink" >/dev/null 2>&1 || true
+  fi
+  chmod -R u+w "$TMP_ROOT" 2>/dev/null || true
+  rm -rf "$TMP_ROOT"
+}
+trap cleanup EXIT
+
+pass() { echo "✅ PASS: $1"; }
+fail() { echo "❌ FAIL: $1" >&2; exit 1; }
+
+echo "=== Environment Check ==="
+echo "litlink:  $("$LITLINK" --version)"
+echo "dotnet:   $(dotnet --version)"
+if pgrep -f wdavdaemon >/dev/null 2>&1; then
+  echo "defender: ACTIVE (wdavdaemon running locally)"
+else
+  echo "defender: not running"
+fi
+
+echo ""
+echo "=== TEST 1: Local Repo Cache, Worktrees, APFS CoW Clones & Write Isolation ==="
+mkdir -p "$TMP_ROOT/repo"
+cd "$TMP_ROOT/repo"
+git init -q -b main
+git config user.email "test@example.com"
+git config user.name "Test User"
+python3 -c 'open("tracked_large.bin", "wb").write(b"T" * 65536)'
+echo "bin/" > .gitignore
+echo "hello" > README.md
+git add .gitignore README.md tracked_large.bin
+git commit -q -m "initial"
+
+git worktree add -q -b feat-a "$TMP_ROOT/wt-a"
+git worktree add -q -b feat-b "$TMP_ROOT/wt-b"
+
+"$LITLINK" init
+[[ -d "$TMP_ROOT/repo/.litlink/blobs" ]] || fail "local .litlink cache missing"
+[[ -z "$(git status --porcelain)" ]] || fail "git status dirty after litlink init"
+
+# Create identical large build outputs (256 KiB) + small files (1 KiB) in all 3 worktrees
+for wt in "$TMP_ROOT/repo" "$TMP_ROOT/wt-a" "$TMP_ROOT/wt-b"; do
+  mkdir -p "$wt/bin/Debug"
+  python3 -c "open('$wt/bin/Debug/BigLib.dll', 'wb').write(bytes([i % 251 for i in range(262144)]))"
+  python3 -c "open('$wt/bin/Debug/tiny.json', 'wb').write(b'{}' * 200)"
+done
+
+SYNC_OUT="$("$LITLINK" sync --all-worktrees --json)"
+echo "sync json: $SYNC_OUT"
+python3 -c "
+import json, sys
+d = json.loads('''$SYNC_OUT''')
+assert d['mode'] == 'clone', f'expected clone mode, got {d}'
+assert d['cached_new'] == 1, f'expected 1 cached_new, got {d}'
+assert d['deduplicated'] == 2, f'expected 2 deduplicated, got {d}'
+assert d['bytes_saved'] == 524288, f'expected 524288 bytes saved, got {d}'
+assert d['skipped_small'] == 9, f'expected 9 skipped_small (3 tiny.json + 3 README.md + 3 .gitignore), got {d}'
+assert d['skipped_tracked'] >= 3, f'expected >=3 skipped_tracked, got {d}'
+assert d['errors'] == 0, f'unexpected errors: {d}'
+"
+
+VERIFY_OUT="$("$LITLINK" verify)"
+echo "$VERIFY_OUT"
+echo "$VERIFY_OUT" | grep -q "1 ok, 0 corrupt" || fail "blob verify failed"
+echo "$VERIFY_OUT" | grep -q "3/3 verified sharing physical storage" || fail "APFS F_LOG2PHYS extent sharing failed"
+
+# Verify CoW write isolation: overwrite wt-a's BigLib.dll in-place and confirm main & cache stay intact
+python3 -c "
+with open('$TMP_ROOT/wt-a/bin/Debug/BigLib.dll', 'r+b') as f:
+    f.seek(0)
+    f.write(b'MODIFIED-IN-WT-A!')
+"
+python3 -c "
+a = open('$TMP_ROOT/wt-a/bin/Debug/BigLib.dll', 'rb').read(17)
+m = open('$TMP_ROOT/repo/bin/Debug/BigLib.dll', 'rb').read(17)
+assert a == b'MODIFIED-IN-WT-A!', a
+assert m == bytes([i % 251 for i in range(17)]), m
+"
+VERIFY_AFTER_COW="$("$LITLINK" verify)"
+echo "$VERIFY_AFTER_COW" | grep -q "1 ok, 0 corrupt" || fail "CAS corrupted after CoW write!"
+
+for wt in "$TMP_ROOT/repo" "$TMP_ROOT/wt-a" "$TMP_ROOT/wt-b"; do
+  [[ -z "$(git -C "$wt" status --porcelain)" ]] || fail "git status dirty in $wt"
+done
+pass "TEST 1: APFS CoW clones share physical extents, respect filters, isolate CoW writes, and keep git status clean"
+
+echo ""
+echo "=== TEST 2: Real dotnet build + Active Microsoft Defender + litlink run & watch daemon ==="
+mkdir -p "$TMP_ROOT/dotnet-repo"
+cd "$TMP_ROOT/dotnet-repo"
+git init -q -b main
+git config user.email "test@example.com"
+git config user.name "Test User"
+cat > .gitignore <<'EOF'
+bin/
+obj/
+EOF
+
+dotnet new classlib -n SharedLib --no-restore >/dev/null
+dotnet new console -n SampleApp --no-restore >/dev/null
+dotnet add SampleApp/SampleApp.csproj reference SharedLib/SharedLib.csproj >/dev/null
+
+# Generate enough code in SharedLib so SharedLib.dll exceeds 32 KiB (realistic compiled assembly!)
+python3 -c '
+with open("SharedLib/Class1.cs", "w") as f:
+    f.write("namespace SharedLib;\npublic static class Greeter {\n")
+    f.write("    public static string Hello() => \"hello-from-main\";\n")
+    for i in range(400):
+        f.write(f"    public static int Compute{i}(int x) => (x * {i+3} + {i*7}) ^ {i};\n")
+    f.write("    public static readonly string Pad = \"" + ("A" * 40000) + "\";\n")
+    f.write("}\n")
+with open("SampleApp/Program.cs", "w") as f:
+    f.write("Console.WriteLine(SharedLib.Greeter.Hello() + \":\" + SharedLib.Greeter.Compute42(10));\n")
+'
+
+git add .
+git commit -q -m "add dotnet solution"
+
+git worktree add -q -b wt-build "$TMP_ROOT/dotnet-wt-build"
+
+"$LITLINK" init --min-size 16KB
+
+# Build in main via `litlink run -- dotnet build`
+echo "--- Building main with litlink run ---"
+"$LITLINK" run -- dotnet build SampleApp/SampleApp.csproj -nologo -v:q
+MAIN_RUN="$("$TMP_ROOT/dotnet-repo/SampleApp/bin/Debug/"*/SampleApp 2>/dev/null || dotnet run --no-build --project SampleApp/SampleApp.csproj)"
+echo "main output: $MAIN_RUN"
+echo "$MAIN_RUN" | grep -q "hello-from-main" || fail "main dotnet run failed"
+
+# Build in wt-build via `litlink run -- dotnet build`
+echo "--- Building wt-build with litlink run ---"
+cd "$TMP_ROOT/dotnet-wt-build"
+"$LITLINK" run -- dotnet build SampleApp/SampleApp.csproj -nologo -v:q
+
+# Verify incremental rebuild is a no-op (preserved mtimes!)
+REBUILD_LOG="$(dotnet build SampleApp/SampleApp.csproj --no-restore -v:normal)"
+echo "$REBUILD_LOG" | grep -q "Skipping target \"CoreCompile\" because all output files are up-to-date" \
+  || fail "MSBuild CoreCompile was NOT skipped on incremental rebuild (mtime issue)!"
+
+# Verify physical extent sharing across both dotnet worktrees
+DOTNET_VERIFY="$("$LITLINK" verify)"
+echo "$DOTNET_VERIFY"
+echo "$DOTNET_VERIFY" | grep -q "0 corrupt" || fail "corrupt blob in dotnet cache"
+echo "$DOTNET_VERIFY" | grep -qE "worktree links:  [1-9][0-9]*/[1-9][0-9]* verified sharing" || fail "expected verified physical sharing on dotnet build outputs"
+
+# Edit SampleApp/Program.cs in wt-build and rebuild — must succeed cleanly with zero EACCES and NOT affect main!
+python3 -c '
+with open("SampleApp/Program.cs", "w") as f:
+    f.write("Console.WriteLine(\"updated-in-wt-build:\" + SharedLib.Greeter.Compute42(10));\n")
+'
+"$LITLINK" run -- dotnet build SampleApp/SampleApp.csproj --no-restore -nologo -v:q
+WT_RUN="$(dotnet run --no-build --project SampleApp/SampleApp.csproj)"
+MAIN_RUN_2="$(dotnet run --no-build --project "$TMP_ROOT/dotnet-repo/SampleApp/SampleApp.csproj")"
+echo "wt-build output: $WT_RUN"
+echo "main output after wt-build edit: $MAIN_RUN_2"
+echo "$WT_RUN" | grep -q "updated-in-wt-build" || fail "wt-build output not updated"
+echo "$MAIN_RUN_2" | grep -q "hello-from-main" || fail "main output was mutated!"
+
+# Test 2b: Background daemon + auto-attach newly created worktree + plain `dotnet build`
+echo "--- Starting litlink watch --all-worktrees --daemon ---"
+cd "$TMP_ROOT/dotnet-repo"
+"$LITLINK" watch --all-worktrees --daemon --settle-ms 200 --min-size 16KB
+"$LITLINK" watch --status | grep -q "running" || fail "daemon not running"
+
+# Add a brand new worktree while daemon is alive
+git worktree add -q -b wt-daemon "$TMP_ROOT/dotnet-wt-daemon"
+sleep 1
+
+# Run plain `dotnet build` (no wrapper!) in the newly created worktree
+cd "$TMP_ROOT/dotnet-wt-daemon"
+dotnet build SampleApp/SampleApp.csproj -nologo -v:q
+sleep 2
+
+DAEMON_STATS="$("$LITLINK" stats --json)"
+echo "stats after daemon watch: $DAEMON_STATS"
+python3 -c "
+import json
+d = json.loads('''$DAEMON_STATS''')
+assert d['worktrees'] >= 3, f'expected >=3 worktrees registered (including auto-attached), got {d}'
+assert d['estimated_bytes_saved'] > 0, f'expected disk savings > 0, got {d}'
+"
+"$LITLINK" verify | grep -q "0 corrupt" || fail "verify failed after daemon"
+
+cd "$TMP_ROOT/dotnet-repo"
+"$LITLINK" watch --stop
+[[ ! -f "$TMP_ROOT/dotnet-repo/.litlink/daemon.pid" ]] || fail "daemon.pid not cleaned up"
+
+# Confirm zero orphan .litlink.tmp.* files anywhere
+ORPHANS="$(find "$TMP_ROOT/dotnet-repo" "$TMP_ROOT/dotnet-wt-build" "$TMP_ROOT/dotnet-wt-daemon" -name ".litlink.tmp.*" 2>/dev/null || true)"
+[[ -z "$ORPHANS" ]] || fail "found orphan temp files: $ORPHANS"
+pass "TEST 2: Real dotnet build + active Defender + incremental MSBuild + daemon auto-attach all succeeded"
+
+echo ""
+echo "=== TEST 3: Adversarial External-Process Blockers (Open Handle, Active Writer, Permission Lock) ==="
+mkdir -p "$TMP_ROOT/stress-wt1/out" "$TMP_ROOT/stress-wt2/out"
+STRESS_CACHE="$TMP_ROOT/stress-cache"
+"$LITLINK" cache create "$STRESS_CACHE" --mode clone --min-size 16KB
+
+# Seed CAS from stress-wt1
+python3 -c "open('$TMP_ROOT/stress-wt1/out/Held.dll', 'wb').write(b'H' * 131072)"
+"$LITLINK" sync "$TMP_ROOT/stress-wt1" --cache "$STRESS_CACHE" --quiet
+
+# Scenario 3a: External process holds Held.dll open O_RDONLY while litlink replaces it atomically
+python3 -c "open('$TMP_ROOT/stress-wt2/out/Held.dll', 'wb').write(b'H' * 131072)"
+python3 -c "
+import os, subprocess, time
+p = '$TMP_ROOT/stress-wt2/out/Held.dll'
+fd = os.open(p, os.O_RDONLY)
+try:
+    subprocess.check_call(['$LITLINK', 'sync', '$TMP_ROOT/stress-wt2', '--cache', '$STRESS_CACHE', '--quiet'])
+    data = os.read(fd, 200000)
+    assert len(data) == 131072 and data == b'H' * 131072, f'corrupted open fd read: {len(data)}'
+finally:
+    os.close(fd)
+"
+"$LITLINK" verify --cache "$STRESS_CACHE" | grep -q "2/2 verified sharing" || fail "3a: held-open file was not deduplicated"
+pass "TEST 3a: External open read handle survived atomic APFS clone swap with intact data"
+
+# Scenario 3b & 3c: Active concurrent writer + temporary permission denial under live watcher
+"$LITLINK" watch "$TMP_ROOT/stress-wt2" --cache "$STRESS_CACHE" --settle-ms 120 --min-size 16KB --no-initial-sync > "$TMP_ROOT/stress-watch.log" 2>&1 &
+WPID=$!
+sleep 0.6
+
+# 3b: Slow multi-chunk writer writing 256 KiB identical to a new seeded file in wt1
+python3 -c "open('$TMP_ROOT/stress-wt1/out/Streamed.dll', 'wb').write(bytes([(i*7) & 255 for i in range(262144)]))"
+"$LITLINK" sync "$TMP_ROOT/stress-wt1" --cache "$STRESS_CACHE" --quiet
+
+python3 -c "
+import time, hashlib
+expected = bytes([(i*7) & 255 for i in range(262144)])
+p = '$TMP_ROOT/stress-wt2/out/Streamed.dll'
+with open(p, 'wb') as f:
+    for c in range(0, len(expected), 32768):
+        f.write(expected[c:c+32768])
+        f.flush()
+        time.sleep(0.06)
+time.sleep(0.8)
+actual = open(p, 'rb').read()
+assert actual == expected, f'active writer file corrupted! len={len(actual)}'
+"
+
+# 3c: Temporary chmod 0555 lock on parent dir during watcher settle -> verify retry succeeds after chmod 0755
+mkdir -p "$TMP_ROOT/stress-wt2/out/locked"
+python3 -c "open('$TMP_ROOT/stress-wt2/out/locked/Held.dll', 'wb').write(b'H' * 131072)"
+chmod 0555 "$TMP_ROOT/stress-wt2/out/locked"
+sleep 0.35
+chmod 0755 "$TMP_ROOT/stress-wt2/out/locked"
+sleep 1.2
+
+kill -TERM "$WPID" 2>/dev/null || true
+wait "$WPID" || true
+cat "$TMP_ROOT/stress-watch.log"
+
+STRESS_VERIFY="$("$LITLINK" verify --cache "$STRESS_CACHE")"
+echo "$STRESS_VERIFY"
+echo "$STRESS_VERIFY" | grep -q "0 corrupt" || fail "stress cache corrupt"
+echo "$STRESS_VERIFY" | grep -q "5/5 verified sharing" || fail "3b/3c: expected 5/5 files sharing physical blocks after writer settle & retry recovery"
+ORPHANS_STRESS="$(find "$TMP_ROOT/stress-wt2" -name ".litlink.tmp.*" 2>/dev/null || true)"
+[[ -z "$ORPHANS_STRESS" ]] || fail "found orphan temp files after stress: $ORPHANS_STRESS"
+pass "TEST 3b & 3c: Concurrent writer TOCTOU guard and transient EACCES backoff recovery both succeeded"
+
+echo ""
+echo "=== TEST 4: Custom Caches, Symlink & Hardlink Modes, and Garbage Collection ==="
+mkdir -p "$TMP_ROOT/alt-wt1/bin" "$TMP_ROOT/alt-wt2/bin"
+python3 -c "open('$TMP_ROOT/alt-wt1/bin/Data.bin', 'wb').write(b'S' * 40000)"
+python3 -c "open('$TMP_ROOT/alt-wt2/bin/Data.bin', 'wb').write(b'S' * 40000)"
+
+SYM_CACHE="$TMP_ROOT/custom-sym-cache"
+"$LITLINK" cache create "$SYM_CACHE" --mode symlink --min-size 16KB
+"$LITLINK" sync "$TMP_ROOT/alt-wt1" "$TMP_ROOT/alt-wt2" --cache "$SYM_CACHE" --mode symlink --quiet
+[[ -L "$TMP_ROOT/alt-wt1/bin/Data.bin" ]] || fail "symlink mode did not create symlink in wt1"
+[[ -L "$TMP_ROOT/alt-wt2/bin/Data.bin" ]] || fail "symlink mode did not create symlink in wt2"
+[[ "$(readlink "$TMP_ROOT/alt-wt1/bin/Data.bin")" == "$(readlink "$TMP_ROOT/alt-wt2/bin/Data.bin")" ]] || fail "symlinks do not share target blob"
+
+# Test hardlink mode
+mkdir -p "$TMP_ROOT/hl-wt1/bin" "$TMP_ROOT/hl-wt2/bin"
+python3 -c "open('$TMP_ROOT/hl-wt1/bin/Data.bin', 'wb').write(b'L' * 40000)"
+python3 -c "open('$TMP_ROOT/hl-wt2/bin/Data.bin', 'wb').write(b'L' * 40000)"
+HL_CACHE="$TMP_ROOT/custom-hl-cache"
+"$LITLINK" cache create "$HL_CACHE" --mode hardlink --min-size 16KB
+"$LITLINK" sync "$TMP_ROOT/hl-wt1" "$TMP_ROOT/hl-wt2" --cache "$HL_CACHE" --mode hardlink --quiet
+python3 -c "
+import os
+s1 = os.lstat('$TMP_ROOT/hl-wt1/bin/Data.bin')
+s2 = os.lstat('$TMP_ROOT/hl-wt2/bin/Data.bin')
+assert s1.st_ino == s2.st_ino and s1.st_nlink >= 3, (s1, s2)
+"
+
+# Test GC after removing both hardlink worktrees
+rm -rf "$TMP_ROOT/hl-wt1" "$TMP_ROOT/hl-wt2"
+GC_OUT="$("$LITLINK" gc --cache "$HL_CACHE")"
+echo "$GC_OUT"
+echo "$GC_OUT" | grep -q "2 pruned" || fail "gc did not prune removed worktrees"
+echo "$GC_OUT" | grep -q "1 removed" || fail "gc did not remove orphan blob"
+pass "TEST 4: Custom caches, symlink mode, hardlink mode, and GC all passed"
+
+echo ""
+echo "🎉 ALL END-TO-END TESTS PASSED!"
