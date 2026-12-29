@@ -105,7 +105,8 @@ python3 -c "
 b = open('$TMP_ROOT/wt-b/bin/Debug/BigLib.dll', 'rb').read()
 assert len(b) == 262144 and b[:17] == bytes([i % 251 for i in range(17)]), 'wt-b corrupted after git clean -fdx'
 "
-"$LITLINK" verify | grep -q "1 ok, 0 corrupt" || fail "verify failed after git clean -fdx"
+VERIFY_CLEAN="$("$LITLINK" verify)"
+echo "$VERIFY_CLEAN" | grep -q "1 ok, 0 corrupt" || fail "verify failed after git clean -fdx"
 pass "TEST 1: APFS CoW clones share physical extents, survive git clean -fdx, isolate CoW writes, and keep git status clean"
 
 echo ""
@@ -184,35 +185,54 @@ echo "$MAIN_RUN_2" | grep -q "hello-from-main" || fail "main output was mutated!
 echo "--- Starting litlink watch --all-worktrees --daemon ---"
 cd "$TMP_ROOT/dotnet-repo"
 "$LITLINK" watch --all-worktrees --daemon --settle-ms 200 --min-size 16KB
-"$LITLINK" watch --status | grep -q "running" || fail "daemon not running"
+WATCH_STATUS="$("$LITLINK" watch --status)"
+echo "$WATCH_STATUS" | grep -q "running" || fail "daemon not running"
 
 # Add a brand new worktree while daemon is alive
 git worktree add -q -b wt-daemon "$TMP_ROOT/dotnet-wt-daemon"
 sleep 1
 
-# Run plain `dotnet build` (no wrapper!) in the newly created worktree
+# Run plain `dotnet build` (no wrapper!) in the newly created worktree + a unique artifact only in wt-daemon
 cd "$TMP_ROOT/dotnet-wt-daemon"
 dotnet build SampleApp/SampleApp.csproj -nologo -v:q
+python3 -c "open('$TMP_ROOT/dotnet-wt-daemon/SampleApp/bin/UniqueOnlyInDaemon.dll', 'wb').write(b'U' * 98304)"
 sleep 2
 
 DAEMON_STATS="$("$LITLINK" stats --json)"
 echo "stats after daemon watch: $DAEMON_STATS"
-python3 -c "
+BLOBS_BEFORE_RM="$(python3 -c "
 import json
 d = json.loads('''$DAEMON_STATS''')
 assert d['worktrees'] >= 3, f'expected >=3 worktrees registered (including auto-attached), got {d}'
 assert d['estimated_bytes_saved'] > 0, f'expected disk savings > 0, got {d}'
-"
-"$LITLINK" verify | grep -q "0 corrupt" || fail "verify failed after daemon"
+print(d['blobs'])
+")"
+DAEMON_VERIFY="$("$LITLINK" verify)"
+echo "$DAEMON_VERIFY" | grep -q "0 corrupt" || fail "verify failed after daemon"
 
+# Remove wt-daemon while daemon is still running -> daemon must detect removal and auto-run GC!
 cd "$TMP_ROOT/dotnet-repo"
+git worktree remove --force "$TMP_ROOT/dotnet-wt-daemon"
+sleep 2
+AFTER_RM_STATS="$("$LITLINK" stats --json)"
+echo "stats after git worktree remove (auto-gc): $AFTER_RM_STATS"
+python3 -c "
+import json
+d = json.loads('''$AFTER_RM_STATS''')
+assert d['worktrees'] == 2, f'expected auto-gc to prune removed worktree down to 2, got {d}'
+assert d['blobs'] < $BLOBS_BEFORE_RM, f'expected auto-gc to remove orphan blob(s) (< $BLOBS_BEFORE_RM), got {d}'
+"
+AUTO_GC_VERIFY="$("$LITLINK" verify)"
+echo "$AUTO_GC_VERIFY" | grep -q "0 corrupt" || fail "verify failed after auto-gc"
+grep -q "auto-gc:" "$TMP_ROOT/dotnet-repo/.git/litlink/daemon.log" || fail "daemon.log missing auto-gc entry"
+
 "$LITLINK" watch --stop
 [[ ! -f "$TMP_ROOT/dotnet-repo/.git/litlink/daemon.pid" ]] || fail "daemon.pid not cleaned up"
 
 # Confirm zero orphan .litlink.tmp.* files anywhere
-ORPHANS="$(find "$TMP_ROOT/dotnet-repo" "$TMP_ROOT/dotnet-wt-build" "$TMP_ROOT/dotnet-wt-daemon" -name ".litlink.tmp.*" 2>/dev/null || true)"
+ORPHANS="$(find "$TMP_ROOT/dotnet-repo" "$TMP_ROOT/dotnet-wt-build" -name ".litlink.tmp.*" 2>/dev/null || true)"
 [[ -z "$ORPHANS" ]] || fail "found orphan temp files: $ORPHANS"
-pass "TEST 2: Real dotnet build + active Defender + incremental MSBuild + daemon auto-attach all succeeded"
+pass "TEST 2: Real dotnet build + active Defender + incremental MSBuild + daemon auto-attach & auto-gc all succeeded"
 
 echo ""
 echo "=== TEST 3: Adversarial External-Process Blockers (Open Handle, Active Writer, Permission Lock) ==="
@@ -237,7 +257,8 @@ try:
 finally:
     os.close(fd)
 "
-"$LITLINK" verify --cache "$STRESS_CACHE" | grep -q "2/2 verified sharing" || fail "3a: held-open file was not deduplicated"
+HOLD_VERIFY="$("$LITLINK" verify --cache "$STRESS_CACHE")"
+echo "$HOLD_VERIFY" | grep -q "2/2 verified sharing" || fail "3a: held-open file was not deduplicated"
 pass "TEST 3a: External open read handle survived atomic APFS clone swap with intact data"
 
 # Scenario 3b & 3c: Active concurrent writer + temporary permission denial under live watcher
@@ -350,10 +371,12 @@ python3 -c "open('$TMP_ROOT/cow-u2/bin/Big.dll', 'wb').write(b'C' * 65536)"
 COW_CACHE="$TMP_ROOT/cow-u-cache"
 "$LITLINK" cache create "$COW_CACHE" --mode clone --min-size 16KB
 "$LITLINK" sync "$TMP_ROOT/cow-u1" "$TMP_ROOT/cow-u2" --cache "$COW_CACHE" --quiet
-"$LITLINK" verify --cache "$COW_CACHE" | grep -q "2/2 verified sharing" || fail "5c: expected 2/2 APFS clones before unsync"
+COW_VERIFY_BEFORE="$("$LITLINK" verify --cache "$COW_CACHE")"
+echo "$COW_VERIFY_BEFORE" | grep -q "2/2 verified sharing" || fail "5c: expected 2/2 APFS clones before unsync"
 "$LITLINK" unsync "$TMP_ROOT/cow-u2" --cache "$COW_CACHE" --materialize --quiet
 # Re-verify cow-u1 is still sharing 1/1 while cow-u2 is unregistered and holds intact bytes
-"$LITLINK" verify --cache "$COW_CACHE" | grep -q "1/1 verified sharing" || fail "5c: expected 1/1 remaining after unsync"
+COW_VERIFY_AFTER="$("$LITLINK" verify --cache "$COW_CACHE")"
+echo "$COW_VERIFY_AFTER" | grep -q "1/1 verified sharing" || fail "5c: expected 1/1 remaining after unsync"
 python3 -c "assert open('$TMP_ROOT/cow-u2/bin/Big.dll', 'rb').read() == b'C' * 65536"
 pass "TEST 5: litlink unsync materialized symlinks, hardlinks, and APFS clones cleanly"
 

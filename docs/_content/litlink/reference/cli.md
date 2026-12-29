@@ -64,7 +64,7 @@ litlink watch --stop
 ```
 
 Options:
-- `--all-worktrees`: Watches all existing linked worktrees plus `<common_dir>/worktrees/` to auto-attach newly created worktrees.
+- `--all-worktrees`: Watches all existing linked worktrees plus `<common_dir>/worktrees/` to auto-attach newly created worktrees and automatically run `gc` whenever a worktree is removed.
 - `--no-initial-sync`: Skip the initial deduplication pass at startup.
 - `--settle-ms <duration>`: Quiet delay before hashing/swapping a modified file (default `300ms`).
 - `--daemon`: Detach into a background process with exclusive `<cache>/daemon.lock`, PID file `<cache>/daemon.pid`, and log `<cache>/daemon.log`.

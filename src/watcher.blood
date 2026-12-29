@@ -34,11 +34,14 @@ pub fn make_watch_config(worktree_roots: [str], cache_dir: str) -> watch.Config 
     }
 }
 
-/// Finds which `WorktreeEngine` owns `abs_path` (longest matching root prefix).
-priv fn find_engine_for_path(engines: [WorktreeEngine], abs_path: str) -> Option<u64> {
+/// Finds which active `WorktreeEngine` owns `abs_path` (longest matching root prefix).
+priv fn find_engine_for_path(engines: [WorktreeEngine], active_flags: [bool], abs_path: str) -> Option<u64> {
     let best_idx: Option<u64> = .None
     let best_len: u64 = 0
     for i in 0..engines.len() {
+        if !active_flags[i] {
+            continue
+        }
         let root = engines[i].repo.worktree_root
         if is_path_within(abs_path, root) && root.len() >= best_len {
             best_idx = .Some(i)
@@ -143,11 +146,13 @@ pub fn run_watcher(
 
     // Open WorktreeEngine per root
     let engines: Vec<WorktreeEngine> = []
+    let active_flags: Vec<bool> = []
     let root_id_to_engine: Map<u32, u64> = Map.new()
     for r in target_roots {
         let rc = discover_repo(r)
         let eng = WorktreeEngine.open(rc, base_cfg, false)?
         engines.push(eng)
+        active_flags.push(true)
     }
 
     // Print startup banner IMMEDIATELY before initial sync so the terminal never looks hung
@@ -219,9 +224,11 @@ pub fn run_watcher(
     let start_ns: u64 = std.sys.Clock.now()
     let last_flush_ns: u64 = start_ns
     let last_report_ns: u64 = start_ns
+    let last_wt_check_ns: u64 = start_ns
     let flush_interval_ns: u64 = 2_000_000_000        // 2 seconds
     let active_report_ns: u64 = 2_000_000_000         // 2 seconds when active
     let idle_heartbeat_ns: u64 = 30_000_000_000       // 30 seconds when idle
+    let wt_check_interval_ns: u64 = 5_000_000_000     // 5 seconds liveness check for rm -rf worktrees
 
     // Rolling delta counters since last status line
     let win_events: u64 = 0
@@ -250,34 +257,42 @@ pub fn run_watcher(
 
         let now_ns = std.sys.Clock.now()
 
-        // Handle kernel queue overflows via incremental rescan
+        let check_worktrees = now_ns >= last_wt_check_ns + wt_check_interval_ns
+
+        // Handle kernel queue overflows via incremental rescan (or trigger worktree removal check)
         overflows.clear()
         let n_ov = watcher.take_overflow(mut overflows)
         if n_ov > 0 {
             for ov in overflows {
                 if root_id_to_engine.lookup(ov.root_id) is .Some(ei) {
-                    if ei < engines.len() {
-                        if !quiet {
-                            let ts = format_local_hms()
-                            std.sys.Stdio.eprintln("[$ts] event queue overflow — rescanning ${engines[ei].repo.worktree_root}")
+                    if ei < engines.len() && active_flags[ei] {
+                        let still_exists = std.sys.Fs.exists(engines[ei].repo.worktree_root) catch {
+                            std.sys.IoError { .. } => false,
                         }
-                        let _ = sync_worktree_with_progress(mut engines[ei], !quiet) catch {
-                            std.sys.IoError { .. } => DedupStats {},
+                        if !still_exists {
+                            check_worktrees = true
+                        } else {
+                            if !quiet {
+                                let ts = format_local_hms()
+                                std.sys.Stdio.eprintln("[$ts] event queue overflow — rescanning ${engines[ei].repo.worktree_root}")
+                            }
+                            let _ = sync_worktree_with_progress(mut engines[ei], !quiet) catch {
+                                std.sys.IoError { .. } => DedupStats {},
+                            }
                         }
                     }
                 }
             }
         }
 
-        let check_new_worktrees = false
         for ev in batch {
             let p = ev.path
-            // Check if a new git worktree was added under `<common_dir>/worktrees`
+            // Check if a git worktree was added or removed under `<common_dir>/worktrees`
             if !wt_admin_dir.is_empty() && is_path_within(p, wt_admin_dir) {
-                check_new_worktrees = true
+                check_worktrees = true
                 continue
             }
-            let .Some(ei) = find_engine_for_path(engines.view_of(), p) else {
+            let .Some(ei) = find_engine_for_path(engines.view_of(), active_flags.view_of(), p) else {
                 continue
             }
             // Hot-reload tracked files when `.git/index` changes
@@ -303,25 +318,100 @@ pub fn run_watcher(
             }
         }
 
-        // Auto-attach newly added Git worktrees
-        if check_new_worktrees {
-            for wt in list_all_worktrees(primary_repo) {
-                if seen_roots.insert(wt.clone()) {
-                    let rc = discover_repo(wt)
-                    let eng_opt: Option<WorktreeEngine> = try {
-                        .Some(WorktreeEngine.open(rc, base_cfg, false)?)
-                    } catch {
-                        std.sys.IoError { .. } => .None,
-                    }
-                    if eng_opt is .Some(new_eng) {
-                        let idx_new = engines.len()
-                        engines.push(new_eng)
-                        if watcher.attach(wt) is .Some(rid) {
-                            root_id_to_engine.insert(rid, idx_new)
+        // Detect removed worktrees (-> auto-gc) and newly added worktrees (-> auto-attach)
+        if check_worktrees {
+            last_wt_check_ns = now_ns
+            let removed_paths: Vec<str> = []
+            for i in 0..engines.len() {
+                if !active_flags[i] {
+                    continue
+                }
+                let wt_root = engines[i].repo.worktree_root
+                let still_exists = std.sys.Fs.exists(wt_root) catch {
+                    std.sys.IoError { .. } => false,
+                }
+                if !still_exists {
+                    active_flags[i] = false
+                    let _ = seen_roots.remove(wt_root)
+                    removed_paths.push(wt_root.clone())
+                    // Purge pending items under the removed worktree
+                    let drop_keys: Vec<str> = []
+                    let pkeys = pending.keys_view()
+                    for k_i in 0..pkeys.len() {
+                        if is_path_within(pkeys[k_i], wt_root) {
+                            drop_keys.push(pkeys[k_i].clone())
                         }
-                        if !quiet {
-                            let ts = format_local_hms()
-                            std.sys.Stdio.eprintln("[$ts] auto-attached new worktree $wt")
+                    }
+                    for dk in drop_keys {
+                        let _ = pending.remove(dk)
+                    }
+                }
+            }
+
+            // Also check if any registered worktree in worktrees.toml disappeared
+            let missing_registered = !removed_paths.is_empty()
+            if !missing_registered {
+                for reg in cas_list_worktrees(base_cfg.cache_dir) {
+                    let ok = std.sys.Fs.exists(reg.root) catch { std.sys.IoError { .. } => false }
+                    if !ok {
+                        missing_registered = true
+                        removed_paths.push(reg.root.clone())
+                    }
+                }
+            }
+
+            if missing_registered {
+                // Flush all live worktrees' StateIndex BEFORE GC so newly cached live blobs are never collected
+                for i in 0..engines.len() {
+                    if active_flags[i] {
+                        let _ = engines[i].flush() catch { std.sys.IoError { .. } => () }
+                    }
+                }
+                let gc_opt: Option<GcReport> = try {
+                    .Some(cas_gc(base_cfg.cache_dir, 0, false)?)
+                } catch {
+                    std.sys.IoError { .. } => .None,
+                }
+                if !quiet {
+                    let ts = format_local_hms()
+                    let label = if removed_paths.is_empty() {
+                        "worktree"
+                    } else if removed_paths.len() == 1 {
+                        removed_paths[0].clone()
+                    } else {
+                        "${removed_paths.len()} worktrees"
+                    }
+                    if gc_opt is .Some(g) {
+                        std.sys.Stdio.eprintln(
+                            "[$ts] worktree removed ($label) — auto-gc: ${g.pruned_worktrees} pruned, ${g.removed_blobs} blob(s) removed (${format_bytes(g.bytes_reclaimed)} reclaimed)"
+                        )
+                    } else {
+                        std.sys.Stdio.eprintln("[$ts] worktree removed ($label)")
+                    }
+                }
+            }
+
+            // Auto-attach newly added Git worktrees
+            if watch_all_worktrees && primary_repo.is_git {
+                for wt in list_all_worktrees(primary_repo) {
+                    if seen_roots.insert(wt.clone()) {
+                        let rc = discover_repo(wt)
+                        let eng_opt: Option<WorktreeEngine> = try {
+                            .Some(WorktreeEngine.open(rc, base_cfg, false)?)
+                        } catch {
+                            std.sys.IoError { .. } => .None,
+                        }
+                        if eng_opt is .Some(new_eng) {
+                            let idx_new = engines.len()
+                            engines.push(new_eng)
+                            active_flags.push(true)
+                            if watcher.attach(wt) is .Some(rid) {
+                                root_id_to_engine.insert(rid, idx_new)
+                            }
+                            if !quiet {
+                                let ts = format_local_hms()
+                                std.sys.Stdio.eprintln("[$ts] auto-attached new worktree $wt")
+                            }
                         }
                     }
                 }
@@ -346,7 +436,7 @@ pub fn run_watcher(
                 let p = ready_paths[i].clone()
                 let attempts = ready_attempts[i]
                 let _ = pending.remove(p.clone())
-                let .Some(ei) = find_engine_for_path(engines.view_of(), p.clone()) else {
+                let .Some(ei) = find_engine_for_path(engines.view_of(), active_flags.view_of(), p.clone()) else {
                     continue
                 }
                 let prev_deduped = engines[ei].stats.deduplicated
@@ -440,8 +530,12 @@ pub fn run_watcher(
                     msg.push_str(" | total: ${tot.deduplicated} deduped (${format_bytes(tot.bytes_saved)} saved), ${tot.cached_new} cached")
                     std.sys.Stdio.eprintln(msg.to_str() ?? "")
                 } else {
+                    let live_cnt: u64 = 0
+                    for j in 0..active_flags.len() {
+                        if active_flags[j] { live_cnt += 1 }
+                    }
                     std.sys.Stdio.eprintln(
-                        "[$ts] idle — watching ${engines.len()} worktree(s) | total: ${tot.deduplicated} deduped (${format_bytes(tot.bytes_saved)} saved), ${tot.cached_new} cached"
+                        "[$ts] idle — watching $live_cnt worktree(s) | total: ${tot.deduplicated} deduped (${format_bytes(tot.bytes_saved)} saved), ${tot.cached_new} cached"
                     )
                 }
                 win_events = 0
@@ -459,7 +553,9 @@ pub fn run_watcher(
         // Periodic state flush
         if now_ns >= last_flush_ns + flush_interval_ns {
             for i in 0..engines.len() {
-                let _ = engines[i].flush() catch { std.sys.IoError { .. } => () }
+                if active_flags[i] {
+                    let _ = engines[i].flush() catch { std.sys.IoError { .. } => () }
+                }
             }
             last_flush_ns = now_ns
         }
@@ -468,7 +564,9 @@ pub fn run_watcher(
     // Final flush on clean shutdown
     let total = DedupStats {}
     for i in 0..engines.len() {
-        let _ = engines[i].flush() catch { std.sys.IoError { .. } => () }
+        if active_flags[i] {
+            let _ = engines[i].flush() catch { std.sys.IoError { .. } => () }
+        }
         total.add(engines[i].stats)
     }
     if !quiet {

@@ -78,7 +78,7 @@ litlink watch --status
 ```
 
 - Uses native OS watching (`FSEvents` on macOS, `inotify` on Linux, `ReadDirectoryChangesExW` on Windows).
-- Automatically watches `<common_dir>/worktrees/` and attaches newly added `git worktree add` directories.
+- Automatically watches `<common_dir>/worktrees/` to attach newly added `git worktree add` directories and automatically runs `gc` when a worktree is removed.
 - Plain `dotnet build` (or any other build tool) runs normally with zero wrapper overhead; settled outputs (`>= 32 KiB`, untracked) are deduplicated moments after creation.
 - Stop cleanly anytime with:
   ```sh
