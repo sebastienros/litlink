@@ -1,6 +1,6 @@
 namespace litlink
 
-pub const LITLINK_VERSION: str = "0.1.1"
+pub const LITLINK_VERSION: str = "0.1.2"
 
 /// Prints top-level CLI usage information.
 pub fn print_help() needs { std.sys.Stdio } fails { std.sys.IoError } {
@@ -320,11 +320,24 @@ priv fn cmd_sync(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clo
 
     let total = DedupStats {}
     let last_mode = base_cfg.mode
-    for t in targets {
+    let show_progress = !quiet && !json_out
+    let multi = targets.len() > 1
+    for ti in 0..targets.len() {
+        let t = targets[ti]
         let rc = discover_repo(t)
         let eng = WorktreeEngine.open(rc, base_cfg, dry_run)?
         last_mode = eng.effective_mode
-        let s = sync_worktree(mut eng)?
+        let label = if multi {
+            "[${ti + 1}/${targets.len()}] ${path_basename(t)}"
+        } else {
+            path_basename(t)
+        }
+        let s = sync_worktree_with_progress(mut eng, show_progress, label.clone())?
+        if show_progress && multi {
+            std.sys.Stdio.eprintln(
+                "✓ $label (${s.scanned} scanned, ${s.deduplicated} deduped, ${s.cached_new} cached, ${format_bytes(s.bytes_saved)} saved)"
+            )
+        }
         total.add(s)
     }
 
