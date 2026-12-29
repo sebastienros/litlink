@@ -1354,29 +1354,39 @@ main.doc { min-width: 0; padding: 48px 56px 72px; }
 }
 .ll-hero__eyebrow {
   display: inline-block;
-  padding: 0.3rem 0.85rem;
+  padding: 0.35rem 0.95rem;
   border-radius: 999px;
-  font-size: 0.82rem;
+  font-size: 0.84rem;
   font-weight: 600;
   letter-spacing: 0.02em;
-  background: color-mix(in srgb, var(--accent, #ff5a4e) 14%, transparent);
-  color: var(--accent-soft, #ff8a80);
-  border: 1px solid color-mix(in srgb, var(--accent, #ff5a4e) 35%, transparent);
-  margin-bottom: 1.1rem;
+  background: var(--accent-soft);
+  color: color-mix(in srgb, var(--accent-ink) 68%, var(--ink));
+  border: 1px solid var(--line-strong);
+  margin-bottom: 1.15rem;
 }
 .ll-hero__title {
-  font-family: var(--font-display, "Fraunces", serif);
+  font-family: var(--font-display);
   font-size: clamp(2.15rem, 4.4vw, 3.35rem);
   line-height: 1.1;
   margin: 0 0 1.1rem;
   letter-spacing: -0.02em;
+  color: var(--ink);
 }
 .ll-hero__lede {
   font-size: 1.12rem;
   line-height: 1.65;
-  color: var(--muted, #a499b5);
+  color: var(--ink-2);
   margin: 0 auto 1.75rem;
   max-width: 720px;
+}
+.ll-hero__lede code,
+.ll-feature code {
+  color: var(--ink);
+  background: var(--surface-2);
+  border: 1px solid var(--line);
+  padding: 0.1rem 0.35rem;
+  border-radius: 5px;
+  font-size: 0.88em;
 }
 .ll-hero__actions {
   display: flex;
@@ -1393,45 +1403,67 @@ main.doc { min-width: 0; padding: 48px 56px 72px; }
   font-weight: 600;
   font-size: 0.96rem;
   text-decoration: none;
-  transition: transform 0.12s ease, opacity 0.12s ease;
+  transition: transform 0.12s ease, background-color 0.12s ease, border-color 0.12s ease;
 }
 .ll-btn:hover { transform: translateY(-1px); }
 .ll-btn--primary {
-  background: linear-gradient(135deg, #e11d48, #f59e0b);
-  color: #fff;
+  background: var(--accent);
+  color: #ffffff;
+  border: 1px solid var(--accent-bright);
+  box-shadow: 0 2px 0 var(--btn-shadow);
+}
+.ll-btn--primary:hover {
+  background: var(--accent-bright);
+  color: #ffffff;
 }
 .ll-btn--ghost {
-  border: 1px solid var(--border, rgba(255,255,255,0.16));
-  color: var(--ink, inherit);
-  background: color-mix(in srgb, var(--surface, #191323) 75%, transparent);
+  border: 1px solid var(--line-strong);
+  color: var(--ink);
+  background: var(--surface);
+}
+.ll-btn--ghost:hover {
+  background: var(--surface-2);
+  border-color: var(--accent-ink);
 }
 .ll-install-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
-  gap: 0.9rem;
+  grid-template-columns: 1fr;
+  gap: 0.8rem;
+  max-width: 780px;
+  margin: 0 auto;
   text-align: left;
 }
 .ll-install-box {
-  background: var(--surface, #16101f);
-  border: 1px solid var(--border, rgba(255,255,255,0.12));
+  background: var(--surface);
+  border: 1px solid var(--line-strong);
   border-radius: 12px;
-  padding: 0.85rem 1rem;
+  padding: 0.9rem 1.15rem;
+  box-shadow: var(--shadow);
 }
 .ll-install-box__label {
-  font-size: 0.78rem;
+  font-size: 0.76rem;
   font-weight: 600;
   text-transform: uppercase;
   letter-spacing: 0.05em;
-  color: var(--muted, #a499b5);
-  margin-bottom: 0.4rem;
+  color: color-mix(in srgb, var(--accent-ink) 75%, var(--ink));
+  margin-bottom: 0.35rem;
 }
 .ll-install-box pre {
   margin: 0;
   overflow-x: auto;
-  font-size: 0.82rem;
+  font-size: 0.84rem;
   background: transparent;
+  color: var(--ink);
   padding: 0;
   border: 0;
+  box-shadow: none;
+}
+.ll-install-box pre code {
+  color: var(--ink);
+  background: transparent;
+  border: 0;
+  padding: 0;
+  font-family: var(--font-mono);
 }
 .ll-demo {
   margin: 0 auto 4rem;
@@ -1441,19 +1473,20 @@ main.doc { min-width: 0; padding: 48px 56px 72px; }
   margin-bottom: 1.25rem;
 }
 .ll-demo__header h2 {
-  font-family: var(--font-display, "Fraunces", serif);
+  font-family: var(--font-display);
   font-size: 1.7rem;
   margin: 0 0 0.35rem;
+  color: var(--ink);
 }
 .ll-demo__header p {
   margin: 0;
-  color: var(--muted, #a499b5);
+  color: var(--ink-2);
 }
 .ll-demo__frame {
   border-radius: 16px;
   overflow: hidden;
-  border: 1px solid color-mix(in srgb, var(--accent, #ff5a4e) 30%, var(--border, rgba(255,255,255,0.14)));
-  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.45);
+  border: 1px solid var(--line-strong);
+  box-shadow: var(--shadow);
   background: #0d0a12;
 }
 .ll-demo__frame video {
@@ -1467,18 +1500,20 @@ main.doc { min-width: 0; padding: 48px 56px 72px; }
   gap: 1.2rem;
 }
 .ll-feature {
-  background: var(--surface, #16101f);
-  border: 1px solid var(--border, rgba(255,255,255,0.12));
+  background: var(--surface);
+  border: 1px solid var(--line);
   border-radius: 14px;
   padding: 1.35rem 1.45rem;
+  box-shadow: var(--shadow);
 }
 .ll-feature h3 {
   margin: 0 0 0.55rem;
   font-size: 1.1rem;
+  color: var(--ink);
 }
 .ll-feature p {
   margin: 0;
   font-size: 0.94rem;
   line-height: 1.6;
-  color: var(--muted, #a499b5);
+  color: var(--ink-2);
 }
