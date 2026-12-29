@@ -225,7 +225,10 @@ jobs:
           python3 -m http.server 18766 --bind 127.0.0.1 --directory release >/tmp/http.log 2>&1 &
           SERVER_PID=$!
           trap 'kill "$SERVER_PID" 2>/dev/null || true' EXIT
-          sleep 1
+          for _ in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:18766/SHA256SUMS.txt >/dev/null 2>&1; then break; fi
+            sleep 0.2
+          done
 
           TMP_DIR="$(mktemp -d)"
           sh install.sh --version "$VERSION" --base-url "http://127.0.0.1:18766" --install-dir "$TMP_DIR/litlink" --no-modify-path
